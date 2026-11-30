@@ -4,7 +4,8 @@ See also the [rdkafka-sys changelog](rdkafka-sys/changelog.md).
 
 ## Unreleased
 
-None
+* Add `AdminClient::incremental_alter_configs` and `IncrementalAlterConfig`
+  to set or delete resource configuration overrides without resetting other settings.
 
 ## 0.38.0 (2025-07-05)
 

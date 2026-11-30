@@ -19,11 +19,12 @@ use futures_util::future::{self, Either, FutureExt};
 use futures_util::ready;
 
 use rdkafka_sys as rdsys;
+use rdkafka_sys::rd_kafka_AlterConfigOpType_t;
 use rdkafka_sys::types::*;
 
 use crate::client::{Client, ClientContext, DefaultClientContext, NativeQueue};
 use crate::config::{ClientConfig, FromClientConfig, FromClientConfigAndContext};
-use crate::error::{IsError, KafkaError, KafkaResult};
+use crate::error::{IsError, KafkaError, KafkaResult, RDKafkaError};
 use crate::log::{trace, warn};
 use crate::util::{cstr_to_owned, AsCArray, ErrBuf, IntoOpaque, KafkaDrop, NativePtr, Timeout};
 use crate::TopicPartitionList;
@@ -367,6 +368,66 @@ impl<C: ClientContext> AdminClient<C> {
         let (native_opts, rx) = opts.to_native(self.client.native_ptr(), &mut err_buf)?;
         unsafe {
             rdsys::rd_kafka_AlterConfigs(
+                self.client.native_ptr(),
+                native_configs.as_c_array(),
+                native_configs.len(),
+                native_opts.ptr(),
+                self.queue.ptr(),
+            );
+        }
+        Ok(rx)
+    }
+
+    /// Incrementally sets or deletes configuration entries without resetting
+    /// unspecified entries. Requires Kafka brokers version 2.3.0 or later.
+    ///
+    /// Changes to each resource are atomic, but changes across resources are not
+    /// transactional. Check each resource's result as well as the request result.
+    ///
+    /// ```no_run
+    /// # use rdkafka::admin::{AdminClient, AdminOptions, IncrementalAlterConfig, ResourceSpecifier};
+    /// # use rdkafka::client::DefaultClientContext;
+    /// # async fn example(admin: &AdminClient<DefaultClientContext>) -> Result<(), Box<dyn std::error::Error>> {
+    /// let change = IncrementalAlterConfig::new(ResourceSpecifier::Topic("events"))
+    ///     .set("retention.ms", "-1")
+    ///     .delete("retention.bytes");
+    /// for result in admin.incremental_alter_configs([&change], &AdminOptions::new()).await? {
+    ///     result.map_err(|(resource, error)| format!("{resource:?}: {error:?}"))?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn incremental_alter_configs<'a, I>(
+        &self,
+        configs: I,
+        opts: &AdminOptions,
+    ) -> impl Future<Output = KafkaResult<Vec<AlterConfigsResult>>>
+    where
+        I: IntoIterator<Item = &'a IncrementalAlterConfig<'a>>,
+    {
+        match self.incremental_alter_configs_inner(configs, opts) {
+            Ok(rx) => Either::Left(IncrementalAlterConfigsFuture { rx }),
+            Err(err) => Either::Right(future::err(err)),
+        }
+    }
+
+    fn incremental_alter_configs_inner<'a, I>(
+        &self,
+        configs: I,
+        opts: &AdminOptions,
+    ) -> KafkaResult<oneshot::Receiver<NativeEvent>>
+    where
+        I: IntoIterator<Item = &'a IncrementalAlterConfig<'a>>,
+    {
+        let mut native_configs = Vec::new();
+        let mut err_buf = ErrBuf::new();
+        for config in configs {
+            native_configs.push(config.to_native()?);
+        }
+        let (native_opts, rx) = opts.to_native(self.client.native_ptr(), &mut err_buf)?;
+        // SAFETY: all request objects outlive the enqueue and the response is sent on `queue`.
+        unsafe {
+            rdsys::rd_kafka_IncrementalAlterConfigs(
                 self.client.native_ptr(),
                 native_configs.as_c_array(),
                 native_configs.len(),
@@ -1309,6 +1370,146 @@ impl<'a> AlterConfig<'a> {
             check_rdkafka_invalid_arg(res, err_buf)?;
         }
         Ok(config)
+    }
+}
+
+/// One resource's incremental configuration changes. Unlisted entries stay unchanged.
+#[derive(Debug)]
+pub struct IncrementalAlterConfig<'a> {
+    /// Resource being changed.
+    pub specifier: ResourceSpecifier<'a>,
+    /// `Some(value)` is SET; `None` is DELETE.
+    pub entries: HashMap<&'a str, Option<&'a str>>,
+}
+
+impl<'a> IncrementalAlterConfig<'a> {
+    /// Creates an empty incremental configuration request.
+    pub fn new(specifier: ResourceSpecifier<'a>) -> Self {
+        Self {
+            specifier,
+            entries: HashMap::new(),
+        }
+    }
+
+    /// Sets one key without resetting unspecified keys.
+    pub fn set(mut self, key: &'a str, value: &'a str) -> Self {
+        self.entries.insert(key, Some(value));
+        self
+    }
+
+    /// Deletes one override, restoring the inherited or default value.
+    pub fn delete(mut self, key: &'a str) -> Self {
+        self.entries.insert(key, None);
+        self
+    }
+
+    fn to_native(&self) -> KafkaResult<NativeConfigResource> {
+        let (name, typ) = match self.specifier {
+            ResourceSpecifier::Topic(name) => (
+                CString::new(name)?,
+                RDKafkaResourceType::RD_KAFKA_RESOURCE_TOPIC,
+            ),
+            ResourceSpecifier::Group(name) => (
+                CString::new(name)?,
+                RDKafkaResourceType::RD_KAFKA_RESOURCE_GROUP,
+            ),
+            ResourceSpecifier::Broker(id) => (
+                CString::new(id.to_string())?,
+                RDKafkaResourceType::RD_KAFKA_RESOURCE_BROKER,
+            ),
+        };
+        // SAFETY: `name` is NUL-terminated and the native resource is checked before use.
+        let config = unsafe {
+            NativeConfigResource::from_ptr(rdsys::rd_kafka_ConfigResource_new(typ, name.as_ptr()))
+                .ok_or_else(|| KafkaError::AdminOpCreation("could not create config resource".into()))?
+        };
+        for (key, value) in &self.entries {
+            let key_c = CString::new(*key)?;
+            let value_c = value.map(CString::new).transpose()?;
+            let value_ptr = value_c
+                .as_ref()
+                .map_or(std::ptr::null(), |value| value.as_ptr());
+            let operation = if value.is_some() {
+                rd_kafka_AlterConfigOpType_t::RD_KAFKA_ALTER_CONFIG_OP_TYPE_SET
+            } else {
+                rd_kafka_AlterConfigOpType_t::RD_KAFKA_ALTER_CONFIG_OP_TYPE_DELETE
+            };
+            // SAFETY: all strings remain valid during this synchronous request construction.
+            // An error object, when present, is owned by the Rust wrapper and destroyed on drop.
+            let error = unsafe {
+                RDKafkaError::from_ptr(rdsys::rd_kafka_ConfigResource_add_incremental_config(
+                    config.ptr(),
+                    key_c.as_ptr(),
+                    operation,
+                    value_ptr,
+                ))
+            };
+            if error.is_error() {
+                return Err(KafkaError::AdminOpCreation(error.to_string()));
+            }
+        }
+        Ok(config)
+    }
+}
+
+struct IncrementalAlterConfigsFuture {
+    rx: oneshot::Receiver<NativeEvent>,
+}
+
+impl Future for IncrementalAlterConfigsFuture {
+    type Output = KafkaResult<Vec<AlterConfigsResult>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let event = ready!(self.rx.poll_unpin(cx)).map_err(|_| KafkaError::Canceled)?;
+        event.check_error()?;
+        // SAFETY: the event is live; the accessor returns null for an incorrect event type.
+        let result = unsafe { rdsys::rd_kafka_event_IncrementalAlterConfigs_result(event.ptr()) };
+        if result.is_null() {
+            // SAFETY: a valid event can report its native type.
+            let typ = unsafe { rdsys::rd_kafka_event_type(event.ptr()) };
+            return Poll::Ready(Err(KafkaError::AdminOpCreation(format!(
+                "incremental alter configs received response of incorrect type ({typ})"
+            ))));
+        }
+        let mut count = 0;
+        // SAFETY: `result` remains alive for this entire owned-result conversion.
+        let resources =
+            unsafe { rdsys::rd_kafka_IncrementalAlterConfigs_result_resources(result, &mut count) };
+        let mut output = Vec::with_capacity(count);
+        for index in 0..count {
+            // SAFETY: the native result exposes exactly `count` resource pointers.
+            let resource = unsafe { *resources.add(index) };
+            let specifier = extract_config_specifier(resource)?;
+            // SAFETY: `resource` is from a completed response.
+            let error = unsafe { rdsys::rd_kafka_ConfigResource_error(resource) };
+            if error.is_error() {
+                output.push(Err((specifier, error.into())));
+            } else {
+                output.push(Ok(specifier));
+            }
+        }
+        Poll::Ready(Ok(output))
+    }
+}
+
+#[cfg(test)]
+mod incremental_config_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_nul_in_resource_keys_and_values() {
+        let configs = [
+            IncrementalAlterConfig::new(ResourceSpecifier::Topic("bad\0topic")),
+            IncrementalAlterConfig::new(ResourceSpecifier::Topic("events"))
+                .set("retention\0.ms", "-1"),
+            IncrementalAlterConfig::new(ResourceSpecifier::Topic("events"))
+                .set("retention.ms", "-1\0"),
+            IncrementalAlterConfig::new(ResourceSpecifier::Topic("events"))
+                .delete("retention\0.ms"),
+        ];
+        for config in configs {
+            assert!(matches!(config.to_native(), Err(KafkaError::Nul(_))));
+        }
     }
 }
 
