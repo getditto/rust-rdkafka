@@ -5,8 +5,9 @@ use std::time::Duration;
 use backon::{BlockingRetryable, ExponentialBuilder};
 
 use rdkafka::admin::{
-    AdminClient, AdminOptions, AlterConfig, ConfigEntry, ConfigSource, GroupResult, NewPartitions,
-    NewTopic, OwnedResourceSpecifier, ResourceSpecifier, TopicReplication,
+    AdminClient, AdminOptions, AlterConfig, ConfigEntry, ConfigResource, ConfigSource, GroupResult,
+    IncrementalAlterConfig, NewPartitions, NewTopic, OwnedResourceSpecifier, ResourceSpecifier,
+    TopicReplication,
 };
 use rdkafka::client::DefaultClientContext;
 use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer, DefaultConsumerContext};
@@ -531,6 +532,217 @@ async fn test_configs() {
         .await
         .expect("alter configs failed");
     assert_eq!(res, &[Ok(OwnedResourceSpecifier::Broker(0))]);
+}
+
+#[tokio::test]
+async fn test_incremental_configs_preserve_overrides_and_restore_inheritance() {
+    let admin = create_admin_client();
+    let topic = rand_test_topic("incremental_configs");
+    let resource = ResourceSpecifier::Topic(&topic);
+    let opts = AdminOptions::new().request_timeout(Some(Duration::from_secs(10)));
+    let result = admin
+        .create_topics(
+            &[NewTopic::new(&topic, 1, TopicReplication::Fixed(1))
+                .set("retention.ms", "123456")
+                .set("max.message.bytes", "20971520")],
+            &opts,
+        )
+        .await
+        .expect("create topic for retention restoration");
+    assert_eq!(result, vec![Ok(topic.clone())]);
+
+    let initial = wait_for_topic_config(&admin, &topic, |config| {
+        config.get("retention.bytes").is_some()
+            && config
+                .get("retention.ms")
+                .is_some_and(|entry| entry.value.as_deref() == Some("123456"))
+    })
+    .await;
+    let inherited = initial
+        .get("retention.bytes")
+        .expect("initial retention.bytes entry is present");
+    assert_ne!(inherited.source, ConfigSource::DynamicTopic);
+
+    let suspend = IncrementalAlterConfig::new(resource)
+        .set("retention.ms", "-1")
+        .set("retention.bytes", "-1");
+    let result = admin.incremental_alter_configs([&suspend], &opts).await;
+    assert_eq!(
+        result,
+        Ok(vec![Ok(OwnedResourceSpecifier::Topic(topic.clone()))])
+    );
+    let config = wait_for_topic_config(&admin, &topic, |config| {
+        ["retention.ms", "retention.bytes"].iter().all(|key| {
+            config
+                .get(key)
+                .is_some_and(|entry| entry.value.as_deref() == Some("-1"))
+        })
+    })
+    .await;
+    for key in ["retention.ms", "retention.bytes"] {
+        let entry = config
+            .get(key)
+            .expect("suspended retention entry is present");
+        assert_eq!(entry.value.as_deref(), Some("-1"));
+        assert_eq!(entry.source, ConfigSource::DynamicTopic);
+    }
+    assert_eq!(
+        config
+            .get("max.message.bytes")
+            .expect("suspension preserves unrelated max.message.bytes entry")
+            .value
+            .as_deref(),
+        Some("20971520")
+    );
+
+    let restore = IncrementalAlterConfig::new(resource)
+        .set("retention.ms", "123456")
+        .delete("retention.bytes");
+    // Repeating DELETE must also succeed after the override is already absent.
+    for _ in 0..2 {
+        let result = admin.incremental_alter_configs([&restore], &opts).await;
+        assert_eq!(
+            result,
+            Ok(vec![Ok(OwnedResourceSpecifier::Topic(topic.clone()))])
+        );
+    }
+    let config = wait_for_topic_config(&admin, &topic, |config| {
+        config
+            .get("retention.ms")
+            .is_some_and(|entry| entry.value.as_deref() == Some("123456"))
+            && config.get("retention.bytes").is_some_and(|entry| {
+                entry.value == inherited.value && entry.source == inherited.source
+            })
+    })
+    .await;
+    let explicit = config
+        .get("retention.ms")
+        .expect("restored retention.ms entry is present");
+    assert_eq!(explicit.value.as_deref(), Some("123456"));
+    assert_eq!(explicit.source, ConfigSource::DynamicTopic);
+    let restored_inherited = config
+        .get("retention.bytes")
+        .expect("restored inherited retention.bytes entry is present");
+    assert_eq!(restored_inherited.value, inherited.value);
+    assert_eq!(restored_inherited.source, inherited.source);
+    assert_eq!(
+        config
+            .get("max.message.bytes")
+            .expect("restoration preserves unrelated max.message.bytes entry")
+            .value
+            .as_deref(),
+        Some("20971520")
+    );
+
+    assert_eq!(
+        admin
+            .delete_topics(&[&topic], &opts)
+            .await
+            .expect("delete retention restoration test topic"),
+        vec![Ok(topic.clone())]
+    );
+}
+
+#[tokio::test]
+async fn test_incremental_configs_report_individual_resource_errors() {
+    let admin = create_admin_client();
+    let valid = rand_test_topic("incremental_valid");
+    let invalid = rand_test_topic("incremental_invalid");
+    let opts = AdminOptions::new().request_timeout(Some(Duration::from_secs(10)));
+    let result = admin
+        .create_topics(
+            &[
+                NewTopic::new(&valid, 1, TopicReplication::Fixed(1)),
+                NewTopic::new(&invalid, 1, TopicReplication::Fixed(1))
+                    .set("retention.ms", "123456"),
+            ],
+            &opts,
+        )
+        .await
+        .expect("create topics for individual resource error test");
+    assert_eq!(result, vec![Ok(valid.clone()), Ok(invalid.clone())]);
+
+    let changes = [
+        IncrementalAlterConfig::new(ResourceSpecifier::Topic(&valid)).set("retention.ms", "-1"),
+        IncrementalAlterConfig::new(ResourceSpecifier::Topic(&invalid))
+            .set("retention.ms", "not-a-number")
+            .set("retention.bytes", "1234"),
+    ];
+    let result = admin
+        .incremental_alter_configs(&changes, &opts)
+        .await
+        .expect("incremental config request returns individual resource results");
+    assert_eq!(
+        result,
+        vec![
+            Ok(OwnedResourceSpecifier::Topic(valid.clone())),
+            Err((
+                OwnedResourceSpecifier::Topic(invalid.clone()),
+                RDKafkaErrorCode::InvalidConfig,
+            )),
+        ]
+    );
+    wait_for_topic_config(&admin, &valid, |config| {
+        config
+            .get("retention.ms")
+            .is_some_and(|entry| entry.value.as_deref() == Some("-1"))
+    })
+    .await;
+    let unchanged = wait_for_topic_config(&admin, &invalid, |config| {
+        config.get("retention.bytes").is_some()
+            && config
+                .get("retention.ms")
+                .is_some_and(|entry| entry.value.as_deref() == Some("123456"))
+    })
+    .await;
+    assert_eq!(
+        unchanged
+            .get("retention.ms")
+            .expect("rejected update retains retention.ms entry")
+            .value
+            .as_deref(),
+        Some("123456")
+    );
+    assert_ne!(
+        unchanged
+            .get("retention.bytes")
+            .expect("rejected update retains inherited retention.bytes entry")
+            .source,
+        ConfigSource::DynamicTopic
+    );
+    assert_eq!(
+        admin
+            .delete_topics(&[&valid, &invalid], &opts)
+            .await
+            .expect("delete individual resource error test topics"),
+        vec![Ok(valid.clone()), Ok(invalid.clone())]
+    );
+}
+
+async fn wait_for_topic_config(
+    admin: &AdminClient<DefaultClientContext>,
+    topic: &str,
+    matches: impl Fn(&ConfigResource) -> bool,
+) -> ConfigResource {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let opts = AdminOptions::new().request_timeout(Some(Duration::from_secs(5)));
+    loop {
+        let config = admin
+            .describe_configs(&[ResourceSpecifier::Topic(topic)], &opts)
+            .await
+            .expect("DescribeConfigs request succeeds while waiting for topic config")
+            .pop()
+            .expect("DescribeConfigs returns a result for the requested topic")
+            .expect("requested topic config is readable");
+        if matches(&config) {
+            return config;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "unexpected topic config: {config:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 #[tokio::test]
