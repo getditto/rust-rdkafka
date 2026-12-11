@@ -4,6 +4,8 @@ See also the [rdkafka-sys changelog](rdkafka-sys/changelog.md).
 
 ## Unreleased
 
+* Add `AdminClient::describe_acls` to retrieve owned Kafka ACL bindings.
+
 * Add `AdminClient::incremental_alter_configs` and `IncrementalAlterConfig`
   to set or delete resource configuration overrides without resetting other settings.
 
