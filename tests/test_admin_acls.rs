@@ -96,11 +96,8 @@ async fn describe_acls_matches_literal_wildcard_and_prefix() {
     let client = admin(&bootstrap);
     let opts = AdminOptions::new().request_timeout(Some(Duration::from_secs(5)));
     let filter = AclBindingFilter {
-        resource_type: AclResourceType::Topic,
-        resource_name: Some(&topic),
-        pattern_type: AclResourcePatternType::Match,
         principal: Some(&principal),
-        ..Default::default()
+        ..AclBindingFilter::matching_resource(AclResourceType::RD_KAFKA_RESOURCE_TOPIC, &topic)
     };
     let bindings = client
         .describe_acls(&filter, &opts)
@@ -122,19 +119,28 @@ async fn describe_acls_matches_literal_wildcard_and_prefix() {
     drop(client);
 
     let expected = [
-        (topic.as_str(), AclResourcePatternType::Literal),
-        ("*", AclResourcePatternType::Literal),
-        (prefix.as_str(), AclResourcePatternType::Prefixed),
+        (
+            topic.as_str(),
+            AclResourcePatternType::RD_KAFKA_RESOURCE_PATTERN_LITERAL,
+        ),
+        (
+            "*",
+            AclResourcePatternType::RD_KAFKA_RESOURCE_PATTERN_LITERAL,
+        ),
+        (
+            prefix.as_str(),
+            AclResourcePatternType::RD_KAFKA_RESOURCE_PATTERN_PREFIXED,
+        ),
     ]
     .into_iter()
     .map(|(name, pattern_type)| AclBinding {
-        resource_type: AclResourceType::Topic,
+        resource_type: AclResourceType::RD_KAFKA_RESOURCE_TOPIC,
         resource_name: name.into(),
         pattern_type,
         principal: principal.clone(),
         host: "*".into(),
-        operation: AclOperation::Describe,
-        permission_type: AclPermissionType::Allow,
+        operation: AclOperation::RD_KAFKA_ACL_OPERATION_DESCRIBE,
+        permission_type: AclPermissionType::RD_KAFKA_ACL_PERMISSION_TYPE_ALLOW,
     })
     .collect::<HashSet<_>>();
     assert_eq!(bindings.len(), expected.len());

@@ -335,8 +335,8 @@ impl<C: ClientContext> AdminClient<C> {
 
     /// Retrieves ACLs that match the supplied filter.
     ///
-    /// Use [`AclResourcePatternType::Match`] with a resource name to find ACLs
-    /// that apply to that resource, including wildcard and prefix rules.
+    /// Use [`AclBindingFilter::matching_resource`] to find ACLs that apply to
+    /// a named resource, including wildcard and prefix rules.
     /// The request future borrows the client while pending. The completed
     /// bindings own their data independently of the client.
     ///
@@ -1397,150 +1397,42 @@ impl Future for DescribeConfigsFuture {
 // Describe ACLs handling
 //
 
-macro_rules! acl_enum {
-    (
-        $(#[$enum_doc:meta])*
-        pub enum $rust:ident: $native:ident {
-            $( $(#[$variant_doc:meta])* $variant:ident = $value:ident, )+
-        }
-    ) => {
-        $(#[$enum_doc])*
-        #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-        #[non_exhaustive]
-        pub enum $rust {
-            $( $(#[$variant_doc])* $variant, )+
-        }
-
-        impl From<$rust> for rdsys::$native {
-            fn from(value: $rust) -> Self {
-                match value {
-                    $( $rust::$variant => Self::$value, )+
-                }
-            }
-        }
-
-        impl From<rdsys::$native> for $rust {
-            fn from(value: rdsys::$native) -> Self {
-                match value {
-                    $( rdsys::$native::$value => Self::$variant, )+
-                    _ => Self::Unknown,
-                }
-            }
-        }
-    };
-}
-
-acl_enum! {
-    /// A Kafka resource type used in an ACL.
-    pub enum AclResourceType: rd_kafka_ResourceType_t {
-        /// An unrecognized resource type.
-        Unknown = RD_KAFKA_RESOURCE_UNKNOWN,
-        /// Any resource type, when filtering.
-        Any = RD_KAFKA_RESOURCE_ANY,
-        /// A topic.
-        Topic = RD_KAFKA_RESOURCE_TOPIC,
-        /// A consumer group.
-        Group = RD_KAFKA_RESOURCE_GROUP,
-        /// The Kafka cluster.
-        Cluster = RD_KAFKA_RESOURCE_BROKER,
-        /// A transactional ID.
-        TransactionalId = RD_KAFKA_RESOURCE_TRANSACTIONAL_ID,
-    }
-}
-
-acl_enum! {
-    /// How an ACL resource name matches Kafka resources.
-    pub enum AclResourcePatternType: rd_kafka_ResourcePatternType_t {
-        /// An unrecognized pattern type.
-        Unknown = RD_KAFKA_RESOURCE_PATTERN_UNKNOWN,
-        /// Any pattern type, when filtering.
-        Any = RD_KAFKA_RESOURCE_PATTERN_ANY,
-        /// Match ACLs that apply to the named resource, including literal,
-        /// wildcard, and prefixed ACLs. Used only in filters.
-        Match = RD_KAFKA_RESOURCE_PATTERN_MATCH,
-        /// A literal resource name or the wildcard name `*`.
-        Literal = RD_KAFKA_RESOURCE_PATTERN_LITERAL,
-        /// A resource name prefix.
-        Prefixed = RD_KAFKA_RESOURCE_PATTERN_PREFIXED,
-    }
-}
-
-acl_enum! {
-    /// A Kafka operation controlled by an ACL.
-    pub enum AclOperation: rd_kafka_AclOperation_t {
-        /// An unrecognized operation.
-        Unknown = RD_KAFKA_ACL_OPERATION_UNKNOWN,
-        /// Any operation, when filtering.
-        Any = RD_KAFKA_ACL_OPERATION_ANY,
-        /// All operations.
-        All = RD_KAFKA_ACL_OPERATION_ALL,
-        /// Read data.
-        Read = RD_KAFKA_ACL_OPERATION_READ,
-        /// Write data.
-        Write = RD_KAFKA_ACL_OPERATION_WRITE,
-        /// Create a resource.
-        Create = RD_KAFKA_ACL_OPERATION_CREATE,
-        /// Delete a resource or its records.
-        Delete = RD_KAFKA_ACL_OPERATION_DELETE,
-        /// Alter a resource.
-        Alter = RD_KAFKA_ACL_OPERATION_ALTER,
-        /// Describe a resource.
-        Describe = RD_KAFKA_ACL_OPERATION_DESCRIBE,
-        /// Perform a broker cluster action.
-        ClusterAction = RD_KAFKA_ACL_OPERATION_CLUSTER_ACTION,
-        /// Describe resource configurations.
-        DescribeConfigs = RD_KAFKA_ACL_OPERATION_DESCRIBE_CONFIGS,
-        /// Alter resource configurations.
-        AlterConfigs = RD_KAFKA_ACL_OPERATION_ALTER_CONFIGS,
-        /// Write records idempotently.
-        IdempotentWrite = RD_KAFKA_ACL_OPERATION_IDEMPOTENT_WRITE,
-    }
-}
-
-acl_enum! {
-    /// Whether a Kafka ACL allows or denies an operation.
-    pub enum AclPermissionType: rd_kafka_AclPermissionType_t {
-        /// An unrecognized permission.
-        Unknown = RD_KAFKA_ACL_PERMISSION_TYPE_UNKNOWN,
-        /// Any permission, when filtering.
-        Any = RD_KAFKA_ACL_PERMISSION_TYPE_ANY,
-        /// Deny the operation.
-        Deny = RD_KAFKA_ACL_PERMISSION_TYPE_DENY,
-        /// Allow the operation.
-        Allow = RD_KAFKA_ACL_PERMISSION_TYPE_ALLOW,
-    }
-}
+pub use rdsys::{
+    rd_kafka_AclOperation_t as AclOperation, rd_kafka_AclPermissionType_t as AclPermissionType,
+    rd_kafka_ResourcePatternType_t as AclResourcePatternType,
+    rd_kafka_ResourceType_t as AclResourceType,
+};
 
 /// Criteria for retrieving ACLs. The default filter matches every ACL.
 /// Each string field can contain up to 32,767 bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AclBindingFilter<'a> {
-    /// The resource type, or `Any`.
+    /// The resource type, or `ANY`.
     pub resource_type: AclResourceType,
     /// The resource name, or `None` for any name.
     pub resource_name: Option<&'a str>,
-    /// The resource pattern, or `Any`.
+    /// The resource pattern, or `ANY`.
     pub pattern_type: AclResourcePatternType,
     /// The Kafka principal, or `None` for any principal.
     pub principal: Option<&'a str>,
     /// The host, or `None` for any host.
     pub host: Option<&'a str>,
-    /// The operation, or `Any`.
+    /// The operation, or `ANY`.
     pub operation: AclOperation,
-    /// The permission, or `Any`.
+    /// The permission, or `ANY`.
     pub permission_type: AclPermissionType,
 }
 
 impl Default for AclBindingFilter<'_> {
     fn default() -> Self {
         Self {
-            resource_type: AclResourceType::Any,
+            resource_type: AclResourceType::RD_KAFKA_RESOURCE_ANY,
             resource_name: None,
-            pattern_type: AclResourcePatternType::Any,
+            pattern_type: AclResourcePatternType::RD_KAFKA_RESOURCE_PATTERN_ANY,
             principal: None,
             host: None,
-            operation: AclOperation::Any,
-            permission_type: AclPermissionType::Any,
+            operation: AclOperation::RD_KAFKA_ACL_OPERATION_ANY,
+            permission_type: AclPermissionType::RD_KAFKA_ACL_PERMISSION_TYPE_ANY,
         }
     }
 }
@@ -1572,7 +1464,17 @@ unsafe impl KafkaDrop for rdsys::rd_kafka_AclBinding_t {
     const DROP: unsafe extern "C" fn(*mut Self) = rdsys::rd_kafka_AclBinding_destroy;
 }
 
-impl AclBindingFilter<'_> {
+impl<'a> AclBindingFilter<'a> {
+    /// Match all ACLs that apply to a named resource.
+    pub fn matching_resource(resource_type: AclResourceType, resource_name: &'a str) -> Self {
+        Self {
+            resource_type,
+            resource_name: Some(resource_name),
+            pattern_type: AclResourcePatternType::RD_KAFKA_RESOURCE_PATTERN_MATCH,
+            ..Self::default()
+        }
+    }
+
     fn to_native(self, err_buf: &mut ErrBuf) -> KafkaResult<NativeAclBinding> {
         // The native DescribeAcls encoder writes string lengths as signed i16 values.
         const MAX_STRING_BYTES: usize = i16::MAX as usize;
@@ -1596,13 +1498,13 @@ impl AclBindingFilter<'_> {
         // librdkafka copies the strings and returns an owned filter on success.
         unsafe {
             NativeAclBinding::from_ptr(rdsys::rd_kafka_AclBindingFilter_new(
-                self.resource_type.into(),
+                self.resource_type,
                 as_ptr(&resource_name),
-                self.pattern_type.into(),
+                self.pattern_type,
                 as_ptr(&principal),
                 as_ptr(&host),
-                self.operation.into(),
-                self.permission_type.into(),
+                self.operation,
+                self.permission_type,
                 err_buf.as_mut_ptr(),
                 err_buf.capacity(),
             ))
@@ -1624,13 +1526,13 @@ impl AclBinding {
         // SAFETY: the native accessors borrow fields from the live binding.
         unsafe {
             Ok(Self {
-                resource_type: rdsys::rd_kafka_AclBinding_restype(binding).into(),
+                resource_type: rdsys::rd_kafka_AclBinding_restype(binding),
                 resource_name: acl_string(rdsys::rd_kafka_AclBinding_name(binding), "name")?,
-                pattern_type: rdsys::rd_kafka_AclBinding_resource_pattern_type(binding).into(),
+                pattern_type: rdsys::rd_kafka_AclBinding_resource_pattern_type(binding),
                 principal: acl_string(rdsys::rd_kafka_AclBinding_principal(binding), "principal")?,
                 host: acl_string(rdsys::rd_kafka_AclBinding_host(binding), "host")?,
-                operation: rdsys::rd_kafka_AclBinding_operation(binding).into(),
-                permission_type: rdsys::rd_kafka_AclBinding_permission_type(binding).into(),
+                operation: rdsys::rd_kafka_AclBinding_operation(binding),
+                permission_type: rdsys::rd_kafka_AclBinding_permission_type(binding),
             })
         }
     }
