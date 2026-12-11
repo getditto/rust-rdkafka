@@ -337,7 +337,18 @@ impl<C: ClientContext> AdminClient<C> {
     ///
     /// Use [`AclResourcePatternType::Match`] with a resource name to find ACLs
     /// that apply to that resource, including wildcard and prefix rules.
-    /// The returned bindings own their data independently of the client.
+    /// The request future borrows the client while pending. The completed
+    /// bindings own their data independently of the client.
+    ///
+    /// ```compile_fail,E0505
+    /// # use rdkafka::admin::{AclBindingFilter, AdminClient, AdminOptions};
+    /// # use rdkafka::client::DefaultClientContext;
+    /// # fn example(client: AdminClient<DefaultClientContext>) {
+    /// let lookup = client.describe_acls(&AclBindingFilter::default(), &AdminOptions::new());
+    /// drop(client);
+    /// drop(lookup);
+    /// # }
+    /// ```
     ///
     /// With the bundled librdkafka revision, a broker rejection can appear as
     /// an empty list. Use this API with an ACL-enabled broker and a client that
@@ -347,7 +358,7 @@ impl<C: ClientContext> AdminClient<C> {
         &self,
         filter: &AclBindingFilter<'_>,
         opts: &AdminOptions,
-    ) -> impl Future<Output = KafkaResult<Vec<AclBinding>>> {
+    ) -> impl Future<Output = KafkaResult<Vec<AclBinding>>> + '_ {
         let rx = (|| {
             let mut err_buf = ErrBuf::new();
             let filter = filter.to_native(&mut err_buf)?;
