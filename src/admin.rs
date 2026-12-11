@@ -29,6 +29,13 @@ use crate::log::{trace, warn};
 use crate::util::{cstr_to_owned, AsCArray, ErrBuf, IntoOpaque, KafkaDrop, NativePtr, Timeout};
 use crate::TopicPartitionList;
 
+mod acl;
+
+pub use self::acl::{
+    AclBinding, AclBindingFilter, AclOperation, AclPermissionType, AclResourcePatternType,
+    AclResourceType,
+};
+
 //
 // ********** ADMIN CLIENT **********
 //
