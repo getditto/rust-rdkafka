@@ -1505,6 +1505,7 @@ acl_enum! {
 }
 
 /// Criteria for retrieving ACLs. The default filter matches every ACL.
+/// Each string field can contain up to 32,767 bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AclBindingFilter<'a> {
     /// The resource type, or `Any`.
@@ -1566,6 +1567,20 @@ unsafe impl KafkaDrop for rdsys::rd_kafka_AclBinding_t {
 
 impl AclBindingFilter<'_> {
     fn to_native(self, err_buf: &mut ErrBuf) -> KafkaResult<NativeAclBinding> {
+        // The native DescribeAcls encoder writes string lengths as signed i16 values.
+        const MAX_STRING_BYTES: usize = i16::MAX as usize;
+        for (field, value) in [
+            ("resource name", self.resource_name),
+            ("principal", self.principal),
+            ("host", self.host),
+        ] {
+            if value.is_some_and(|value| value.len() > MAX_STRING_BYTES) {
+                return Err(KafkaError::AdminOpCreation(format!(
+                    "ACL filter {field} exceeds the Kafka limit of {MAX_STRING_BYTES} bytes"
+                )));
+            }
+        }
+
         let resource_name = self.resource_name.map(CString::new).transpose()?;
         let principal = self.principal.map(CString::new).transpose()?;
         let host = self.host.map(CString::new).transpose()?;
@@ -1651,6 +1666,48 @@ mod describe_acls_tests {
             assert!(matches!(
                 filter.to_native(&mut ErrBuf::new()),
                 Err(KafkaError::Nul(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn acl_filter_strings_must_fit_the_kafka_wire_length() {
+        let max_length = "x".repeat(i16::MAX as usize);
+        let oversized = "é".repeat(i16::MAX as usize / 2 + 1);
+        let valid = AclBindingFilter {
+            resource_name: Some(&max_length),
+            principal: Some(&max_length),
+            host: Some(&max_length),
+            ..Default::default()
+        };
+        assert!(valid.to_native(&mut ErrBuf::new()).is_ok());
+
+        for (filter, field) in [
+            (
+                AclBindingFilter {
+                    resource_name: Some(&oversized),
+                    ..valid
+                },
+                "resource name",
+            ),
+            (
+                AclBindingFilter {
+                    principal: Some(&oversized),
+                    ..valid
+                },
+                "principal",
+            ),
+            (
+                AclBindingFilter {
+                    host: Some(&oversized),
+                    ..valid
+                },
+                "host",
+            ),
+        ] {
+            assert!(matches!(
+                filter.to_native(&mut ErrBuf::new()),
+                Err(KafkaError::AdminOpCreation(message)) if message.contains(field)
             ));
         }
     }
