@@ -358,6 +358,9 @@ impl<C: ClientContext> AdminClient<C> {
     /// an empty list. Use this API with an ACL-enabled broker and a client that
     /// has Cluster Describe permission. An empty list alone does not establish
     /// that the broker authorized the request.
+    ///
+    /// The bundled client reports user and delegation-token resources and
+    /// token operations as `UNKNOWN`.
     pub fn describe_acls(
         &self,
         filter: &AclBindingFilter<'_>,
