@@ -350,6 +350,10 @@ impl<C: ClientContext> AdminClient<C> {
     /// # }
     /// ```
     ///
+    /// On large ACL inventories, prefer a filter for a specific resource.
+    /// The bundled librdkafka revision uses stack space proportional to the
+    /// size of the returned ACL strings while parsing the response.
+    ///
     /// With the bundled librdkafka revision, a broker rejection can appear as
     /// an empty list. Use this API with an ACL-enabled broker and a client that
     /// has Cluster Describe permission. An empty list alone does not establish
