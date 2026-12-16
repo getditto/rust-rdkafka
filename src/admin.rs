@@ -438,6 +438,59 @@ impl<C: ClientContext> AdminClient<C> {
         Ok(rx)
     }
 
+    /// Lists consumer group IDs visible to this client.
+    ///
+    /// Returns the first broker error even if other brokers returned groups.
+    /// Kafka may silently omit groups the client is not authorized to see.
+    pub async fn list_consumer_groups(&self, opts: &AdminOptions) -> KafkaResult<Vec<String>> {
+        let rx = {
+            let (options, rx) = opts.to_native(self.client.native_ptr(), &mut ErrBuf::new())?;
+            // SAFETY: the client and queue are live and librdkafka copies the options.
+            unsafe {
+                rdsys::rd_kafka_ListConsumerGroups(
+                    self.client.native_ptr(),
+                    options.ptr(),
+                    self.queue.ptr(),
+                );
+            }
+            rx
+        };
+        let event = rx.await.map_err(|_| KafkaError::Canceled)?;
+        event.check_error()?;
+
+        // SAFETY: the event owns both arrays and their entries. Only access
+        // entries within the returned counts and copy IDs before dropping it.
+        unsafe {
+            let result = rdsys::rd_kafka_event_ListConsumerGroups_result(event.ptr());
+            if result.is_null() {
+                return Err(KafkaError::AdminOpCreation(
+                    "missing ListConsumerGroups result".into(),
+                ));
+            }
+            let mut count = 0;
+            let errors = rdsys::rd_kafka_ListConsumerGroups_result_errors(result, &mut count);
+            if count > 0 {
+                return Err(KafkaError::GroupListFetch(
+                    rdsys::rd_kafka_error_code(*errors).into(),
+                ));
+            }
+            let groups = rdsys::rd_kafka_ListConsumerGroups_result_valid(result, &mut count);
+            let mut ids = Vec::with_capacity(count);
+            for i in 0..count {
+                let id = rdsys::rd_kafka_ConsumerGroupListing_group_id(*groups.add(i));
+                ids.push(
+                    CStr::from_ptr(id)
+                        .to_str()
+                        .map_err(|_| {
+                            KafkaError::AdminOpCreation("invalid UTF-8 in consumer group ID".into())
+                        })?
+                        .to_owned(),
+                );
+            }
+            Ok(ids)
+        }
+    }
+
     /// Returns the client underlying this admin client.
     pub fn inner(&self) -> &Client<C> {
         &self.client

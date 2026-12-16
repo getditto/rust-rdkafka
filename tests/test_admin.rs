@@ -840,3 +840,28 @@ async fn test_event_errors() {
         Err(KafkaError::AdminOp(RDKafkaErrorCode::OperationTimedOut))
     );
 }
+
+#[tokio::test]
+async fn list_consumer_groups_reports_broker_errors() {
+    // The mock brokers support metadata but do not implement ListGroups.
+    let cluster = rdkafka::mocking::MockCluster::new(2).unwrap();
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", cluster.bootstrap_servers())
+        .create()
+        .unwrap();
+    let opts = AdminOptions::new().request_timeout(Some(Duration::from_secs(5)));
+    let error = admin.list_consumer_groups(&opts).await.unwrap_err();
+    assert!(matches!(error, KafkaError::GroupListFetch(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn list_consumer_groups_returns_committed_group() {
+    let group = rand_test_group();
+    create_consumer_group(&group).await;
+
+    let groups = create_admin_client()
+        .list_consumer_groups(&AdminOptions::default())
+        .await
+        .unwrap();
+    assert!(groups.contains(&group), "missing {group} in {groups:?}");
+}

@@ -6,6 +6,8 @@ See also the [rdkafka-sys changelog](rdkafka-sys/changelog.md).
 
 * Add `AdminClient::incremental_alter_configs` and `IncrementalAlterConfig`
   to set or delete resource configuration overrides without resetting other settings.
+* Add `AdminClient::list_consumer_groups` to list group IDs and reject partial
+  results, and `TopicPartitionListElem::metadata_bytes` to read raw offset metadata.
 
 ## 0.38.0 (2025-07-05)
 
