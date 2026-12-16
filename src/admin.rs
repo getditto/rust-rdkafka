@@ -429,13 +429,15 @@ impl<C: ClientContext> AdminClient<C> {
         Ok(rx)
     }
 
-    /// Describe the cluster. Use [`AdminOptions::include_authorized_operations`]
-    /// to request the caller's permissions.
+    /// Describe the caller's cluster permissions. Request them with
+    /// [`AdminOptions::include_authorized_operations`] on brokers supporting
+    /// Metadata v8 or later. For cluster identity, use
+    /// [`Client::fetch_cluster_id`](crate::client::Client::fetch_cluster_id).
     ///
-    /// Only call this method with brokers that consistently return a cluster ID
-    /// in Metadata responses (version 2 or later). If the ID is absent, the
-    /// bundled librdkafka can dereference a null pointer and crash the process
-    /// before this future returns.
+    /// Only use this method with brokers that consistently return a cluster ID
+    /// in Metadata responses. If the ID is absent (including Metadata v0 and
+    /// v1), the bundled librdkafka can hang or crash the process before this
+    /// future returns, even with a request timeout.
     pub fn describe_cluster(
         &self,
         opts: &AdminOptions,
@@ -452,21 +454,12 @@ impl<C: ClientContext> AdminClient<C> {
                 ));
             }
             let mut count = 0;
-            // SAFETY: the event owns both fields. Copy them before the event drops.
+            // SAFETY: the event owns the operations. Copy them before it drops.
             unsafe {
-                let id = rdsys::rd_kafka_DescribeCluster_result_cluster_id(result);
-                let controller = rdsys::rd_kafka_DescribeCluster_result_controller(result);
-                let controller_id =
-                    (!controller.is_null()).then(|| rdsys::rd_kafka_Node_id(controller));
                 let ops = rdsys::rd_kafka_DescribeCluster_result_authorized_operations(
                     result, &mut count,
                 );
                 Ok(ClusterDescription {
-                    id: if id.is_null() {
-                        None
-                    } else {
-                        copy_cluster_id(CStr::from_ptr(id), controller_id)
-                    },
                     authorized_operations: copy_operations(ops, count)?,
                 })
             }
@@ -1582,21 +1575,8 @@ impl Future for DescribeConfigsFuture {
 /// Owned metadata returned by [`AdminClient::describe_cluster`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClusterDescription {
-    /// Broker-reported cluster ID, when available. Omitted if the controller
-    /// is unknown or its ID makes the native cluster ID unreliable.
-    pub id: Option<String>,
     /// Permissions reported for this identity. Empty if omitted or not requested.
     pub authorized_operations: Vec<AclOperation>,
-}
-
-fn copy_cluster_id(id: &CStr, controller_id: Option<i32>) -> Option<String> {
-    // The bundled Metadata parser copies the length-delimited ID with strlen.
-    // Only a leading zero in the following big-endian controller ID terminates
-    // the copy at the right byte. An unknown controller is encoded as -1.
-    if controller_id?.to_be_bytes()[0] != 0 {
-        return None;
-    }
-    id.to_str().ok().map(str::to_owned)
 }
 
 /// Owned metadata returned by [`AdminClient::describe_topics`].
@@ -1821,17 +1801,6 @@ unsafe fn acl_string(value: *const c_char, field: &str) -> KafkaResult<String> {
 #[cfg(test)]
 mod describe_tests {
     use super::*;
-
-    #[test]
-    fn cluster_id_excludes_controller_bytes() {
-        let id = CStr::from_bytes_with_nul(b"cluster\0").unwrap();
-        assert_eq!(copy_cluster_id(id, Some(42)).as_deref(), Some("cluster"));
-        let unknown = CStr::from_bytes_with_nul(b"cluster\xff\xff\xff\xff\0").unwrap();
-        assert_eq!(copy_cluster_id(unknown, None), None);
-        // A nonzero high byte can also be valid UTF-8.
-        let extended = CStr::from_bytes_with_nul(b"clusterA\0").unwrap();
-        assert_eq!(copy_cluster_id(extended, Some(0x41000000)), None);
-    }
 
     #[test]
     fn rejects_nul_in_acl_filter_strings() {
