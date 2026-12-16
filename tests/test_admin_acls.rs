@@ -113,6 +113,28 @@ async fn describe_acls_matches_literal_wildcard_and_prefix() {
 }
 
 #[tokio::test]
+async fn rejects_omitted_requested_permissions() {
+    use rdkafka::error::KafkaError;
+
+    // MockCluster omits authorized operations even when requested.
+    let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();
+    cluster.create_topic("orders", 1, 1).unwrap();
+    let client = admin(&cluster.bootstrap_servers());
+    let opts = AdminOptions::new()
+        .broker_id(1)
+        .request_timeout(Some(Duration::from_secs(5)))
+        .include_authorized_operations(true);
+    let cluster = client.describe_cluster(&opts).await;
+    let topics = client.describe_topics(["orders"], &opts).await;
+    for error in [cluster.unwrap_err(), topics.unwrap_err()] {
+        assert!(matches!(
+            error,
+            KafkaError::AdminOpCreation(message) if message.contains("omitted requested authorized operations")
+        ));
+    }
+}
+
+#[tokio::test]
 async fn describe_cluster_omits_unrequested_permissions() {
     let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();
     let client = admin(&cluster.bootstrap_servers());

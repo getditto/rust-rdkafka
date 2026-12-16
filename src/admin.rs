@@ -418,6 +418,7 @@ impl<C: ClientContext> AdminClient<C> {
         opts: &AdminOptions,
     ) -> impl Future<Output = KafkaResult<ClusterDescription>> + '_ {
         let rx = self.describe_cluster_inner(opts);
+        let requested = opts.include_authorized_operations;
         async move {
             let event = rx?.await.map_err(|_| KafkaError::Canceled)?;
             event.check_error()?;
@@ -435,7 +436,7 @@ impl<C: ClientContext> AdminClient<C> {
                     result, &mut count,
                 );
                 Ok(ClusterDescription {
-                    authorized_operations: copy_operations(ops, count)?,
+                    authorized_operations: copy_operations(ops, count, requested)?,
                 })
             }
         }
@@ -473,6 +474,7 @@ impl<C: ClientContext> AdminClient<C> {
         I: IntoIterator<Item = &'a str>,
     {
         let rx = self.describe_topics_inner(topics, opts);
+        let requested = opts.include_authorized_operations;
         async move {
             let (rx, expected) = rx?;
             let event = rx.await.map_err(|_| KafkaError::Canceled)?;
@@ -501,7 +503,7 @@ impl<C: ClientContext> AdminClient<C> {
                     let topic = unsafe { topic.as_ref() }.ok_or_else(|| {
                         KafkaError::AdminOpCreation("missing topic description".into())
                     })?;
-                    TopicDescription::from_native(topic)
+                    TopicDescription::from_native(topic, requested)
                 })
                 .collect()
         }
@@ -774,7 +776,9 @@ impl AdminOptions {
     }
 
     /// Request authorized operations in cluster and topic descriptions.
-    /// Disabled by default.
+    /// Disabled by default. When enabled, missing permissions on a successful
+    /// cluster or topic description fail the entire request. An explicit empty
+    /// set is valid. Broker errors for individual topics remain per-topic errors.
     pub fn include_authorized_operations(mut self, include: bool) -> Self {
         self.include_authorized_operations = include;
         self
@@ -1550,7 +1554,7 @@ impl Future for DescribeConfigsFuture {
 /// Owned metadata returned by [`AdminClient::describe_cluster`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClusterDescription {
-    /// Permissions reported for this identity. Empty if omitted or not requested.
+    /// Permissions for this identity. Empty if none were granted or requested.
     pub authorized_operations: Vec<AclOperation>,
 }
 
@@ -1559,7 +1563,7 @@ pub struct ClusterDescription {
 pub struct TopicDescription {
     /// Kafka topic name.
     pub name: String,
-    /// Permissions reported for this identity. Empty if omitted or not requested.
+    /// Permissions for this identity. Empty if none were granted or requested.
     pub authorized_operations: Vec<AclOperation>,
 }
 
@@ -1575,6 +1579,7 @@ unsafe impl KafkaDrop for rdsys::rd_kafka_TopicCollection_t {
 impl TopicDescription {
     fn from_native(
         topic: &rdsys::rd_kafka_TopicDescription_t,
+        requested: bool,
     ) -> KafkaResult<TopicDescriptionResult> {
         // SAFETY: the topic and all borrowed fields are live for this conversion.
         unsafe {
@@ -1591,7 +1596,7 @@ impl TopicDescription {
             let ops = rdsys::rd_kafka_TopicDescription_authorized_operations(topic, &mut count);
             Ok(Ok(Self {
                 name,
-                authorized_operations: copy_operations(ops, count)?,
+                authorized_operations: copy_operations(ops, count, requested)?,
             }))
         }
     }
@@ -1601,8 +1606,15 @@ impl TopicDescription {
 unsafe fn copy_operations(
     ops: *const AclOperation,
     count: usize,
+    requested: bool,
 ) -> KafkaResult<Vec<AclOperation>> {
     if count == 0 {
+        // librdkafka uses a non-null sentinel for a reported empty set.
+        if requested && ops.is_null() {
+            return Err(KafkaError::AdminOpCreation(
+                "broker omitted requested authorized operations".into(),
+            ));
+        }
         return Ok(Vec::new());
     }
     if ops.is_null() {
@@ -1693,6 +1705,14 @@ impl<'a> AclBindingFilter<'a> {
 #[cfg(test)]
 mod describe_tests {
     use super::*;
+
+    #[test]
+    fn accepts_explicitly_empty_permissions() {
+        let empty: [AclOperation; 0] = [];
+        // SAFETY: the empty array supplies a non-null pointer and zero entries.
+        let operations = unsafe { copy_operations(empty.as_ptr(), 0, true) }.unwrap();
+        assert!(operations.is_empty());
+    }
 
     fn topic_filter(name: &str) -> AclBindingFilter<'_> {
         AclBindingFilter::matching_resource(AclResourceType::RD_KAFKA_RESOURCE_TOPIC, name)
