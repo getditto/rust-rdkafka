@@ -5,7 +5,7 @@
 //! [`AdminClient`]: struct.AdminClient.html
 
 use std::collections::HashMap;
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{c_void, CStr, CString};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -333,24 +333,20 @@ impl<C: ClientContext> AdminClient<C> {
         Ok(rx)
     }
 
-    /// Retrieves ACLs that match the supplied filter.
-    ///
-    /// Use [`AclBindingFilter::matching_resource`] to find ACLs that apply to
-    /// a named resource, including wildcard and prefix rules.
-    /// The request future borrows the client while pending. The completed
-    /// bindings own their data independently of the client.
+    /// Count the ACLs that apply to a named resource, including wildcard
+    /// and prefix rules. The result owns only the count.
     ///
     /// ```compile_fail,E0505
-    /// # use rdkafka::admin::{AclBindingFilter, AdminClient, AdminOptions};
+    /// # use rdkafka::admin::{AclBindingFilter, AclResourceType, AdminClient, AdminOptions};
     /// # use rdkafka::client::DefaultClientContext;
     /// # fn example(client: AdminClient<DefaultClientContext>) {
-    /// let lookup = client.describe_acls(&AclBindingFilter::default(), &AdminOptions::new());
+    /// let filter = AclBindingFilter::matching_resource(AclResourceType::RD_KAFKA_RESOURCE_TOPIC, "orders");
+    /// let lookup = client.describe_acls(&filter, &AdminOptions::new());
     /// drop(client);
     /// drop(lookup);
     /// # }
     /// ```
     ///
-    /// On large ACL inventories, prefer a filter for a specific resource.
     /// The bundled librdkafka revision uses stack space proportional to the
     /// size of the returned ACL strings while parsing the response.
     /// It can also abort the process if a response contains more than 100,000
@@ -363,13 +359,11 @@ impl<C: ClientContext> AdminClient<C> {
     /// that the broker authorized the request.
     ///
     /// The bundled client rejects filters for `RD_KAFKA_RESOURCE_TRANSACTIONAL_ID`.
-    /// In results, it reports transactional ID, user and delegation-token
-    /// resources and token operations as `UNKNOWN`.
     pub fn describe_acls(
         &self,
         filter: &AclBindingFilter<'_>,
         opts: &AdminOptions,
-    ) -> impl Future<Output = KafkaResult<Vec<AclBinding>>> + '_ {
+    ) -> impl Future<Output = KafkaResult<AclMatches>> + '_ {
         let rx = self.describe_acls_inner(filter, opts);
         async move {
             let event = rx?.await.map_err(|_| KafkaError::Canceled)?;
@@ -384,27 +378,8 @@ impl<C: ClientContext> AdminClient<C> {
 
             let mut count = 0;
             // SAFETY: the non-null result is owned by the live event.
-            let bindings = unsafe { rdsys::rd_kafka_DescribeAcls_result_acls(result, &mut count) };
-            if count == 0 {
-                return Ok(Vec::new());
-            }
-            if bindings.is_null() {
-                return Err(KafkaError::AdminOpCreation(
-                    "describe ACLs omitted its result array".into(),
-                ));
-            }
-            // SAFETY: librdkafka returns an array of count pointers owned by the
-            // event. Each pointer is checked and converted before the event drops.
-            unsafe { slice::from_raw_parts(bindings, count) }
-                .iter()
-                .map(|&binding| {
-                    // SAFETY: each non-null pointer refers to an event-owned ACL.
-                    let binding = unsafe { binding.as_ref() }.ok_or_else(|| {
-                        KafkaError::AdminOpCreation("describe ACLs returned a null binding".into())
-                    })?;
-                    AclBinding::from_native(binding)
-                })
-                .collect()
+            unsafe { rdsys::rd_kafka_DescribeAcls_result_acls(result, &mut count) };
+            Ok(AclMatches(count))
         }
     }
 
@@ -1644,62 +1619,31 @@ unsafe fn copy_operations(
 //
 
 pub use rdsys::{
-    rd_kafka_AclOperation_t as AclOperation, rd_kafka_AclPermissionType_t as AclPermissionType,
-    rd_kafka_ResourcePatternType_t as AclResourcePatternType,
-    rd_kafka_ResourceType_t as AclResourceType,
+    rd_kafka_AclOperation_t as AclOperation, rd_kafka_ResourceType_t as AclResourceType,
 };
 
-/// Criteria for retrieving ACLs. The default filter matches every ACL.
-/// Each string field can contain up to 32,767 bytes.
+/// ACLs matching a named resource, across all principals and operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AclBindingFilter<'a> {
-    /// The resource type, or `ANY`.
-    pub resource_type: AclResourceType,
-    /// The resource name, or `None` for any name.
-    pub resource_name: Option<&'a str>,
-    /// The resource pattern, or `ANY`.
-    pub pattern_type: AclResourcePatternType,
-    /// The Kafka principal, or `None` for any principal.
-    pub principal: Option<&'a str>,
-    /// The host, or `None` for any host.
-    pub host: Option<&'a str>,
-    /// The operation, or `ANY`.
-    pub operation: AclOperation,
-    /// The permission, or `ANY`.
-    pub permission_type: AclPermissionType,
+    resource_type: AclResourceType,
+    resource_name: &'a str,
 }
 
-impl Default for AclBindingFilter<'_> {
-    fn default() -> Self {
-        Self {
-            resource_type: AclResourceType::RD_KAFKA_RESOURCE_ANY,
-            resource_name: None,
-            pattern_type: AclResourcePatternType::RD_KAFKA_RESOURCE_PATTERN_ANY,
-            principal: None,
-            host: None,
-            operation: AclOperation::RD_KAFKA_ACL_OPERATION_ANY,
-            permission_type: AclPermissionType::RD_KAFKA_ACL_PERMISSION_TYPE_ANY,
-        }
+/// Number of ACLs reported by [`AdminClient::describe_acls`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AclMatches(usize);
+
+impl AclMatches {
+    /// Number of matching ACLs reported by the broker.
+    pub fn len(&self) -> usize {
+        self.0
     }
-}
 
-/// An owned ACL binding returned by the broker.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct AclBinding {
-    /// The type of Kafka resource.
-    pub resource_type: AclResourceType,
-    /// The name or prefix of the Kafka resource.
-    pub resource_name: String,
-    /// How the resource name is interpreted.
-    pub pattern_type: AclResourcePatternType,
-    /// The Kafka principal subject to this ACL.
-    pub principal: String,
-    /// The host or wildcard to which this ACL applies.
-    pub host: String,
-    /// The operation controlled by this ACL.
-    pub operation: AclOperation,
-    /// Whether the operation is allowed or denied.
-    pub permission_type: AclPermissionType,
+    /// Whether the broker reported no matches. See [`AdminClient::describe_acls`]
+    /// for the authorization requirements when relying on an empty result.
+    pub fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
 }
 
 type NativeAclBinding = NativePtr<rdsys::rd_kafka_AclBinding_t>;
@@ -1715,42 +1659,29 @@ impl<'a> AclBindingFilter<'a> {
     pub fn matching_resource(resource_type: AclResourceType, resource_name: &'a str) -> Self {
         Self {
             resource_type,
-            resource_name: Some(resource_name),
-            pattern_type: AclResourcePatternType::RD_KAFKA_RESOURCE_PATTERN_MATCH,
-            ..Self::default()
+            resource_name,
         }
     }
 
     fn to_native(self, err_buf: &mut ErrBuf) -> KafkaResult<NativeAclBinding> {
         // The native DescribeAcls encoder writes string lengths as signed i16 values.
-        const MAX_STRING_BYTES: usize = i16::MAX as usize;
-        for (field, value) in [
-            ("resource name", self.resource_name),
-            ("principal", self.principal),
-            ("host", self.host),
-        ] {
-            if value.is_some_and(|value| value.len() > MAX_STRING_BYTES) {
-                return Err(KafkaError::AdminOpCreation(format!(
-                    "ACL filter {field} exceeds the Kafka limit of {MAX_STRING_BYTES} bytes"
-                )));
-            }
+        if self.resource_name.len() > i16::MAX as usize {
+            return Err(KafkaError::AdminOpCreation(
+                "ACL filter resource name exceeds the Kafka limit of 32767 bytes".into(),
+            ));
         }
-
-        let resource_name = self.resource_name.map(CString::new).transpose()?;
-        let principal = self.principal.map(CString::new).transpose()?;
-        let host = self.host.map(CString::new).transpose()?;
-        let as_ptr = |value: &Option<CString>| value.as_deref().map_or(ptr::null(), CStr::as_ptr);
-        // SAFETY: the optional strings and error buffer live through the call.
-        // librdkafka copies the strings and returns an owned filter on success.
+        let name = CString::new(self.resource_name)?;
+        // SAFETY: librdkafka copies the name and returns an owned filter.
+        // Null principal and host match all identities and hosts.
         unsafe {
             NativeAclBinding::from_ptr(rdsys::rd_kafka_AclBindingFilter_new(
                 self.resource_type,
-                as_ptr(&resource_name),
-                self.pattern_type,
-                as_ptr(&principal),
-                as_ptr(&host),
-                self.operation,
-                self.permission_type,
+                name.as_ptr(),
+                rdsys::rd_kafka_ResourcePatternType_t::RD_KAFKA_RESOURCE_PATTERN_MATCH,
+                ptr::null(),
+                ptr::null(),
+                AclOperation::RD_KAFKA_ACL_OPERATION_ANY,
+                rdsys::rd_kafka_AclPermissionType_t::RD_KAFKA_ACL_PERMISSION_TYPE_ANY,
                 err_buf.as_mut_ptr(),
                 err_buf.capacity(),
             ))
@@ -1759,112 +1690,33 @@ impl<'a> AclBindingFilter<'a> {
     }
 }
 
-impl AclBinding {
-    fn from_native(binding: &rdsys::rd_kafka_AclBinding_t) -> KafkaResult<Self> {
-        // SAFETY: binding is borrowed from the live DescribeAcls event.
-        let error = unsafe { rdsys::rd_kafka_AclBinding_error(binding) };
-        if !error.is_null() {
-            // SAFETY: the non-null error is owned by the live binding.
-            let code = unsafe { rdsys::rd_kafka_error_code(error) };
-            return Err(KafkaError::AdminOp(code.into()));
-        }
-
-        // SAFETY: the native accessors borrow fields from the live binding.
-        unsafe {
-            Ok(Self {
-                resource_type: rdsys::rd_kafka_AclBinding_restype(binding),
-                resource_name: acl_string(rdsys::rd_kafka_AclBinding_name(binding), "name")?,
-                pattern_type: rdsys::rd_kafka_AclBinding_resource_pattern_type(binding),
-                principal: acl_string(rdsys::rd_kafka_AclBinding_principal(binding), "principal")?,
-                host: acl_string(rdsys::rd_kafka_AclBinding_host(binding), "host")?,
-                operation: rdsys::rd_kafka_AclBinding_operation(binding),
-                permission_type: rdsys::rd_kafka_AclBinding_permission_type(binding),
-            })
-        }
-    }
-}
-
-/// Copies a string returned by a live librdkafka ACL binding.
-unsafe fn acl_string(value: *const c_char, field: &str) -> KafkaResult<String> {
-    if value.is_null() {
-        return Err(KafkaError::AdminOpCreation(format!(
-            "describe ACLs omitted the binding {field}"
-        )));
-    }
-    // SAFETY: the caller holds the binding that owns this NUL-terminated string.
-    CStr::from_ptr(value)
-        .to_str()
-        .map(str::to_owned)
-        .map_err(|err| KafkaError::AdminOpCreation(format!("invalid ACL {field}: {err}")))
-}
-
 #[cfg(test)]
 mod describe_tests {
     use super::*;
 
-    #[test]
-    fn rejects_nul_in_acl_filter_strings() {
-        for filter in [
-            AclBindingFilter {
-                resource_name: Some("bad\0topic"),
-                ..Default::default()
-            },
-            AclBindingFilter {
-                principal: Some("bad\0principal"),
-                ..Default::default()
-            },
-            AclBindingFilter {
-                host: Some("bad\0host"),
-                ..Default::default()
-            },
-        ] {
-            assert!(matches!(
-                filter.to_native(&mut ErrBuf::new()),
-                Err(KafkaError::Nul(_))
-            ));
-        }
+    fn topic_filter(name: &str) -> AclBindingFilter<'_> {
+        AclBindingFilter::matching_resource(AclResourceType::RD_KAFKA_RESOURCE_TOPIC, name)
     }
 
     #[test]
-    fn acl_filter_strings_must_fit_the_kafka_wire_length() {
+    fn rejects_nul_in_acl_resource_name() {
+        assert!(matches!(
+            topic_filter("bad\0topic").to_native(&mut ErrBuf::new()),
+            Err(KafkaError::Nul(_))
+        ));
+    }
+
+    #[test]
+    fn acl_resource_name_must_fit_the_kafka_wire_length() {
         let max_length = "x".repeat(i16::MAX as usize);
         let oversized = "é".repeat(i16::MAX as usize / 2 + 1);
-        let valid = AclBindingFilter {
-            resource_name: Some(&max_length),
-            principal: Some(&max_length),
-            host: Some(&max_length),
-            ..Default::default()
-        };
-        assert!(valid.to_native(&mut ErrBuf::new()).is_ok());
-
-        for (filter, field) in [
-            (
-                AclBindingFilter {
-                    resource_name: Some(&oversized),
-                    ..valid
-                },
-                "resource name",
-            ),
-            (
-                AclBindingFilter {
-                    principal: Some(&oversized),
-                    ..valid
-                },
-                "principal",
-            ),
-            (
-                AclBindingFilter {
-                    host: Some(&oversized),
-                    ..valid
-                },
-                "host",
-            ),
-        ] {
-            assert!(matches!(
-                filter.to_native(&mut ErrBuf::new()),
-                Err(KafkaError::AdminOpCreation(message)) if message.contains(field)
-            ));
-        }
+        assert!(topic_filter(&max_length)
+            .to_native(&mut ErrBuf::new())
+            .is_ok());
+        assert!(matches!(
+            topic_filter(&oversized).to_native(&mut ErrBuf::new()),
+            Err(KafkaError::AdminOpCreation(message)) if message.contains("resource name")
+        ));
     }
 
     #[tokio::test]
@@ -1882,7 +1734,7 @@ mod describe_tests {
         let timeout = KafkaError::AdminOp(RDKafkaErrorCode::OperationTimedOut);
         assert_eq!(
             client
-                .describe_acls(&AclBindingFilter::default(), &opts)
+                .describe_acls(&topic_filter("topic"), &opts)
                 .await
                 .unwrap_err(),
             timeout
