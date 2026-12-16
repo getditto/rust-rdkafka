@@ -4,6 +4,9 @@ See also the [rdkafka-sys changelog](rdkafka-sys/changelog.md).
 
 ## Unreleased
 
+* Add `AdminClient::describe_acls`, `describe_cluster` and `describe_topics` for
+  owned ACL bindings and cluster and topic permissions.
+
 * Add `AdminClient::incremental_alter_configs` and `IncrementalAlterConfig`
   to set or delete resource configuration overrides without resetting other settings.
 
