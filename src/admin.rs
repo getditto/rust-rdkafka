@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use std::{ptr, slice};
 
 use futures_channel::oneshot;
 use futures_util::future::{self, Either, FutureExt};
@@ -332,6 +333,226 @@ impl<C: ClientContext> AdminClient<C> {
         Ok(rx)
     }
 
+    /// Count the ACLs that apply to a named resource, including wildcard
+    /// and prefix rules. The result owns only the count.
+    ///
+    /// ```compile_fail,E0505
+    /// # use rdkafka::admin::{AclBindingFilter, AclResourceType, AdminClient, AdminOptions};
+    /// # use rdkafka::client::DefaultClientContext;
+    /// # fn example(client: AdminClient<DefaultClientContext>) {
+    /// let filter = AclBindingFilter::matching_resource(AclResourceType::RD_KAFKA_RESOURCE_TOPIC, "orders");
+    /// let lookup = client.describe_acls(&filter, &AdminOptions::new());
+    /// drop(client);
+    /// drop(lookup);
+    /// # }
+    /// ```
+    ///
+    /// The bundled librdkafka revision uses stack space proportional to the
+    /// size of the returned ACL strings while parsing the response.
+    /// It can also abort the process if a response contains more than 100,000
+    /// resource groups or more than 100,000 ACLs for any one resource.
+    /// A resource-specific filter can still exceed the per-resource limit.
+    ///
+    /// With the bundled librdkafka revision, a broker rejection can appear as
+    /// an empty list. Use this API with an ACL-enabled broker and a client that
+    /// has Cluster Describe permission. An empty list alone does not establish
+    /// that the broker authorized the request.
+    ///
+    /// The bundled client rejects filters for `RD_KAFKA_RESOURCE_TRANSACTIONAL_ID`.
+    pub fn describe_acls(
+        &self,
+        filter: &AclBindingFilter<'_>,
+        opts: &AdminOptions,
+    ) -> impl Future<Output = KafkaResult<AclMatches>> + '_ {
+        let rx = self.describe_acls_inner(filter, opts);
+        async move {
+            let event = rx?.await.map_err(|_| KafkaError::Canceled)?;
+            event.check_error()?;
+            // SAFETY: the event is live; the typed accessor checks the event type.
+            let result = unsafe { rdsys::rd_kafka_event_DescribeAcls_result(event.ptr()) };
+            if result.is_null() {
+                return Err(KafkaError::AdminOpCreation(
+                    "describe ACLs received a response of the wrong type".into(),
+                ));
+            }
+
+            let mut count = 0;
+            // SAFETY: the non-null result is owned by the live event.
+            unsafe { rdsys::rd_kafka_DescribeAcls_result_acls(result, &mut count) };
+            Ok(AclMatches(count))
+        }
+    }
+
+    fn describe_acls_inner(
+        &self,
+        filter: &AclBindingFilter<'_>,
+        opts: &AdminOptions,
+    ) -> KafkaResult<oneshot::Receiver<NativeEvent>> {
+        let mut err_buf = ErrBuf::new();
+        let filter = filter.to_native(&mut err_buf)?;
+        let (options, rx) = opts.to_native(self.client.native_ptr(), &mut err_buf)?;
+        // SAFETY: the request objects and queue are live. librdkafka copies the
+        // filter and options before returning and sends the response to the queue.
+        unsafe {
+            rdsys::rd_kafka_DescribeAcls(
+                self.client.native_ptr(),
+                filter.ptr(),
+                options.ptr(),
+                self.queue.ptr(),
+            );
+        }
+        Ok(rx)
+    }
+
+    /// Describe the caller's cluster permissions. Request them with
+    /// [`AdminOptions::include_authorized_operations`] on brokers supporting
+    /// Metadata v8 or later. For cluster identity, use
+    /// [`Client::fetch_cluster_id`](crate::client::Client::fetch_cluster_id).
+    ///
+    /// Only use this method with brokers that consistently return a cluster ID
+    /// in Metadata responses. If the ID is absent (including Metadata v0 and
+    /// v1), the bundled librdkafka can hang or crash the process before this
+    /// future returns, even with a request timeout.
+    pub fn describe_cluster(
+        &self,
+        opts: &AdminOptions,
+    ) -> impl Future<Output = KafkaResult<ClusterDescription>> + '_ {
+        let rx = self.describe_cluster_inner(opts);
+        let requested = opts.include_authorized_operations;
+        async move {
+            let event = rx?.await.map_err(|_| KafkaError::Canceled)?;
+            event.check_error()?;
+            // SAFETY: the typed accessor checks the live event's type.
+            let result = unsafe { rdsys::rd_kafka_event_DescribeCluster_result(event.ptr()) };
+            if result.is_null() {
+                return Err(KafkaError::AdminOpCreation(
+                    "expected a DescribeCluster response".into(),
+                ));
+            }
+            let mut count = 0;
+            // SAFETY: the event owns the operations. Copy them before it drops.
+            unsafe {
+                let ops = rdsys::rd_kafka_DescribeCluster_result_authorized_operations(
+                    result, &mut count,
+                );
+                Ok(ClusterDescription {
+                    authorized_operations: copy_operations(ops, count, requested)?,
+                })
+            }
+        }
+    }
+
+    fn describe_cluster_inner(
+        &self,
+        opts: &AdminOptions,
+    ) -> KafkaResult<oneshot::Receiver<NativeEvent>> {
+        let (options, rx) = opts.to_native(self.client.native_ptr(), &mut ErrBuf::new())?;
+        // SAFETY: the client and queue are live. Kafka copies the options.
+        unsafe {
+            rdsys::rd_kafka_DescribeCluster(
+                self.client.native_ptr(),
+                options.ptr(),
+                self.queue.ptr(),
+            );
+        }
+        Ok(rx)
+    }
+
+    /// Describe named topics in request order. Each topic can fail independently.
+    /// Use [`AdminOptions::include_authorized_operations`] to request permissions.
+    ///
+    /// When the negotiated Metadata version is below 4 (Kafka before 0.11),
+    /// the request cannot disable automatic topic creation. If the broker has
+    /// `auto.create.topics.enable=true`, describing a missing topic can create it
+    /// and return a successful description.
+    pub fn describe_topics<'a, I>(
+        &self,
+        topics: I,
+        opts: &AdminOptions,
+    ) -> impl Future<Output = KafkaResult<Vec<TopicDescriptionResult>>> + '_
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let rx = self.describe_topics_inner(topics, opts);
+        let requested = opts.include_authorized_operations;
+        async move {
+            let (rx, expected) = rx?;
+            let event = rx.await.map_err(|_| KafkaError::Canceled)?;
+            event.check_error()?;
+            // SAFETY: the typed accessor checks the live event's type.
+            let result = unsafe { rdsys::rd_kafka_event_DescribeTopics_result(event.ptr()) };
+            if result.is_null() {
+                return Err(KafkaError::AdminOpCreation(
+                    "expected a DescribeTopics response".into(),
+                ));
+            }
+            let mut count = 0;
+            // SAFETY: result is live and count points to writable memory.
+            let topics =
+                unsafe { rdsys::rd_kafka_DescribeTopics_result_topics(result, &mut count) };
+            if topics.is_null() || count != expected {
+                return Err(KafkaError::AdminOpCreation(format!(
+                    "expected {expected} topic descriptions, received {count}"
+                )));
+            }
+            // SAFETY: the array and each non-null entry are owned by the live event.
+            unsafe { slice::from_raw_parts(topics, count) }
+                .iter()
+                .map(|&topic| {
+                    // SAFETY: non-null descriptions are valid until the event drops.
+                    let topic = unsafe { topic.as_ref() }.ok_or_else(|| {
+                        KafkaError::AdminOpCreation("missing topic description".into())
+                    })?;
+                    TopicDescription::from_native(topic, requested)
+                })
+                .collect()
+        }
+    }
+
+    fn describe_topics_inner<'a, I>(
+        &self,
+        topics: I,
+        opts: &AdminOptions,
+    ) -> KafkaResult<(oneshot::Receiver<NativeEvent>, usize)>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let topics = topics
+            .into_iter()
+            .map(|name| {
+                if name.is_empty() || name.len() > i16::MAX as usize {
+                    return Err(KafkaError::AdminOpCreation(
+                        "invalid topic name length".into(),
+                    ));
+                }
+                Ok(CString::new(name)?)
+            })
+            .collect::<KafkaResult<Vec<_>>>()?;
+        if topics.is_empty() {
+            return Err(KafkaError::AdminOpCreation("no topics to describe".into()));
+        }
+        let mut names: Vec<_> = topics.iter().map(|name| name.as_ptr()).collect();
+        // SAFETY: the collection copies the live NUL-terminated names.
+        let collection = unsafe {
+            NativePtr::from_ptr(rdsys::rd_kafka_TopicCollection_of_topic_names(
+                names.as_mut_ptr(),
+                names.len(),
+            ))
+        }
+        .ok_or_else(|| KafkaError::AdminOpCreation("creating topic collection failed".into()))?;
+        let (options, rx) = opts.to_native(self.client.native_ptr(), &mut ErrBuf::new())?;
+        // SAFETY: Kafka copies the collection and options before returning.
+        unsafe {
+            rdsys::rd_kafka_DescribeTopics(
+                self.client.native_ptr(),
+                collection.ptr(),
+                options.ptr(),
+                self.queue.ptr(),
+            );
+        }
+        Ok((rx, topics.len()))
+    }
+
     /// Sets configuration parameters for the specified resources,
     /// resetting unspecified parameters to their default values.
     ///
@@ -541,6 +762,7 @@ impl NativePtr<RDKafkaEvent> {
 /// Options for an admin API request.
 #[derive(Default)]
 pub struct AdminOptions {
+    include_authorized_operations: bool,
     request_timeout: Option<Timeout>,
     operation_timeout: Option<Timeout>,
     validate_only: bool,
@@ -551,6 +773,15 @@ impl AdminOptions {
     /// Creates a new `AdminOptions`.
     pub fn new() -> AdminOptions {
         AdminOptions::default()
+    }
+
+    /// Request authorized operations in cluster and topic descriptions.
+    /// Disabled by default. When enabled, missing permissions on a successful
+    /// cluster or topic description fail the entire request. An explicit empty
+    /// set is valid. Broker errors for individual topics remain per-topic errors.
+    pub fn include_authorized_operations(mut self, include: bool) -> Self {
+        self.include_authorized_operations = include;
+        self
     }
 
     /// Sets the overall request timeout, including broker lookup, request
@@ -653,6 +884,21 @@ impl AdminOptions {
                 )
             };
             check_rdkafka_invalid_arg(res, err_buf)?;
+        }
+
+        if self.include_authorized_operations {
+            // SAFETY: options is live. The returned error, if any, transfers to the wrapper.
+            let error = unsafe {
+                RDKafkaError::from_ptr(
+                    rdsys::rd_kafka_AdminOptions_set_include_authorized_operations(
+                        native_opts.ptr(),
+                        1,
+                    ),
+                )
+            };
+            if error.is_error() {
+                return Err(KafkaError::AdminOpCreation(error.to_string()));
+            }
         }
 
         let (tx, rx) = oneshot::channel();
@@ -1302,6 +1548,228 @@ impl Future for DescribeConfigsFuture {
             }))
         }
         Poll::Ready(Ok(out))
+    }
+}
+
+/// Owned metadata returned by [`AdminClient::describe_cluster`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClusterDescription {
+    /// Permissions for this identity. Empty if none were granted or requested.
+    pub authorized_operations: Vec<AclOperation>,
+}
+
+/// Owned metadata returned by [`AdminClient::describe_topics`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TopicDescription {
+    /// Kafka topic name.
+    pub name: String,
+    /// Permissions for this identity. Empty if none were granted or requested.
+    pub authorized_operations: Vec<AclOperation>,
+}
+
+/// A topic description or the failed topic's name and broker error.
+pub type TopicDescriptionResult = Result<TopicDescription, (String, RDKafkaErrorCode)>;
+
+// SAFETY: NativePtr owns each collection created by TopicCollection_of_topic_names.
+unsafe impl KafkaDrop for rdsys::rd_kafka_TopicCollection_t {
+    const TYPE: &'static str = "topic collection";
+    const DROP: unsafe extern "C" fn(*mut Self) = rdsys::rd_kafka_TopicCollection_destroy;
+}
+
+impl TopicDescription {
+    fn from_native(
+        topic: &rdsys::rd_kafka_TopicDescription_t,
+        requested: bool,
+    ) -> KafkaResult<TopicDescriptionResult> {
+        // SAFETY: the topic and all borrowed fields are live for this conversion.
+        unsafe {
+            let name = rdsys::rd_kafka_TopicDescription_name(topic);
+            if name.is_null() {
+                return Err(KafkaError::AdminOpCreation("missing topic name".into()));
+            }
+            let name = cstr_to_owned(name);
+            let error = rdsys::rd_kafka_TopicDescription_error(topic);
+            if !error.is_null() {
+                return Ok(Err((name, rdsys::rd_kafka_error_code(error).into())));
+            }
+            let mut count = 0;
+            let ops = rdsys::rd_kafka_TopicDescription_authorized_operations(topic, &mut count);
+            Ok(Ok(Self {
+                name,
+                authorized_operations: copy_operations(ops, count, requested)?,
+            }))
+        }
+    }
+}
+
+/// The caller must keep the event owning the operation array alive until it is copied.
+unsafe fn copy_operations(
+    ops: *const AclOperation,
+    count: usize,
+    requested: bool,
+) -> KafkaResult<Vec<AclOperation>> {
+    if count == 0 {
+        // librdkafka uses a non-null sentinel for a reported empty set.
+        if requested && ops.is_null() {
+            return Err(KafkaError::AdminOpCreation(
+                "broker omitted requested authorized operations".into(),
+            ));
+        }
+        return Ok(Vec::new());
+    }
+    if ops.is_null() {
+        return Err(KafkaError::AdminOpCreation(
+            "missing authorized operations".into(),
+        ));
+    }
+    // SAFETY: the native accessor returned count entries owned by the live event.
+    Ok(slice::from_raw_parts(ops, count).to_vec())
+}
+
+//
+// Describe ACLs handling
+//
+
+pub use rdsys::{
+    rd_kafka_AclOperation_t as AclOperation, rd_kafka_ResourceType_t as AclResourceType,
+};
+
+/// ACLs matching a named resource, across all principals and operations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AclBindingFilter<'a> {
+    resource_type: AclResourceType,
+    resource_name: &'a str,
+}
+
+/// Number of ACLs reported by [`AdminClient::describe_acls`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AclMatches(usize);
+
+impl AclMatches {
+    /// Number of matching ACLs reported by the broker.
+    pub fn len(&self) -> usize {
+        self.0
+    }
+
+    /// Whether the broker reported no matches. See [`AdminClient::describe_acls`]
+    /// for the authorization requirements when relying on an empty result.
+    pub fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+}
+
+type NativeAclBinding = NativePtr<rdsys::rd_kafka_AclBinding_t>;
+
+// SAFETY: the native destructor owns both ACL bindings and ACL binding filters.
+unsafe impl KafkaDrop for rdsys::rd_kafka_AclBinding_t {
+    const TYPE: &'static str = "ACL binding";
+    const DROP: unsafe extern "C" fn(*mut Self) = rdsys::rd_kafka_AclBinding_destroy;
+}
+
+impl<'a> AclBindingFilter<'a> {
+    /// Match all ACLs that apply to a named resource.
+    pub fn matching_resource(resource_type: AclResourceType, resource_name: &'a str) -> Self {
+        Self {
+            resource_type,
+            resource_name,
+        }
+    }
+
+    fn to_native(self, err_buf: &mut ErrBuf) -> KafkaResult<NativeAclBinding> {
+        // The native DescribeAcls encoder writes string lengths as signed i16 values.
+        if self.resource_name.len() > i16::MAX as usize {
+            return Err(KafkaError::AdminOpCreation(
+                "ACL filter resource name exceeds the Kafka limit of 32767 bytes".into(),
+            ));
+        }
+        let name = CString::new(self.resource_name)?;
+        // SAFETY: librdkafka copies the name and returns an owned filter.
+        // Null principal and host match all identities and hosts.
+        unsafe {
+            NativeAclBinding::from_ptr(rdsys::rd_kafka_AclBindingFilter_new(
+                self.resource_type,
+                name.as_ptr(),
+                rdsys::rd_kafka_ResourcePatternType_t::RD_KAFKA_RESOURCE_PATTERN_MATCH,
+                ptr::null(),
+                ptr::null(),
+                AclOperation::RD_KAFKA_ACL_OPERATION_ANY,
+                rdsys::rd_kafka_AclPermissionType_t::RD_KAFKA_ACL_PERMISSION_TYPE_ANY,
+                err_buf.as_mut_ptr(),
+                err_buf.capacity(),
+            ))
+        }
+        .ok_or_else(|| KafkaError::AdminOpCreation(err_buf.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod describe_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_explicitly_empty_permissions() {
+        let empty: [AclOperation; 0] = [];
+        // SAFETY: the empty array supplies a non-null pointer and zero entries.
+        let operations = unsafe { copy_operations(empty.as_ptr(), 0, true) }.unwrap();
+        assert!(operations.is_empty());
+    }
+
+    fn topic_filter(name: &str) -> AclBindingFilter<'_> {
+        AclBindingFilter::matching_resource(AclResourceType::RD_KAFKA_RESOURCE_TOPIC, name)
+    }
+
+    #[test]
+    fn rejects_nul_in_acl_resource_name() {
+        assert!(matches!(
+            topic_filter("bad\0topic").to_native(&mut ErrBuf::new()),
+            Err(KafkaError::Nul(_))
+        ));
+    }
+
+    #[test]
+    fn acl_resource_name_must_fit_the_kafka_wire_length() {
+        let max_length = "x".repeat(i16::MAX as usize);
+        let oversized = "é".repeat(i16::MAX as usize / 2 + 1);
+        assert!(topic_filter(&max_length)
+            .to_native(&mut ErrBuf::new())
+            .is_ok());
+        assert!(matches!(
+            topic_filter(&oversized).to_native(&mut ErrBuf::new()),
+            Err(KafkaError::AdminOpCreation(message)) if message.contains("resource name")
+        ));
+    }
+
+    #[tokio::test]
+    async fn describe_requests_honor_request_timeout() {
+        // The bound listener reserves a loopback address without answering Kafka requests.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client: AdminClient<_> = crate::ClientConfig::new()
+            .set(
+                "bootstrap.servers",
+                listener.local_addr().unwrap().to_string(),
+            )
+            .create()
+            .unwrap();
+        let opts = AdminOptions::new().request_timeout(Some(std::time::Duration::from_millis(100)));
+        let timeout = KafkaError::AdminOp(RDKafkaErrorCode::OperationTimedOut);
+        assert_eq!(
+            client
+                .describe_acls(&topic_filter("topic"), &opts)
+                .await
+                .unwrap_err(),
+            timeout
+        );
+        assert_eq!(client.describe_cluster(&opts).await.unwrap_err(), timeout);
+        assert_eq!(
+            client.describe_topics(["topic"], &opts).await.unwrap_err(),
+            timeout
+        );
+        for topics in [vec![], vec![""], vec!["invalid\0name"]] {
+            assert_ne!(
+                client.describe_topics(topics, &opts).await.unwrap_err(),
+                timeout
+            );
+        }
     }
 }
 
