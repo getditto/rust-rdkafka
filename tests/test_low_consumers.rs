@@ -582,3 +582,93 @@ fn committed_offsets_preserve_embedded_nul_metadata() -> Result<(), KafkaError> 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn try_headers_handles_absent_undecodable_and_shared_headers() -> Result<(), KafkaError> {
+    use rdkafka::message::{Header, Headers, OwnedHeaders};
+    use rdkafka::producer::{FutureProducer, FutureRecord};
+
+    let cluster = rdkafka::mocking::MockCluster::new(1)?;
+    cluster.create_topic("headers", 1, 1)?;
+    let mut config = ClientConfig::new();
+    config.set("bootstrap.servers", cluster.bootstrap_servers());
+    let producer: FutureProducer = config.create()?;
+    // The bundled librdkafka decoder rejects counts above 100,000.
+    let make_headers = |count| {
+        let mut headers = OwnedHeaders::new_with_capacity(count);
+        for _ in 0..count {
+            headers = headers.insert(Header {
+                key: "h",
+                value: Some(""),
+            });
+        }
+        headers
+    };
+    let timeout = Duration::from_secs(10);
+    for headers in [
+        None,
+        Some(make_headers(100_001)),
+        Some(make_headers(10_000)),
+    ] {
+        let mut record = FutureRecord::<(), _>::to("headers")
+            .partition(0)
+            .payload("value");
+        record.headers = headers;
+        producer
+            .send(record, timeout)
+            .await
+            .map_err(|(err, _)| err)?;
+    }
+    let consumer: BaseConsumer = config.set("group.id", "headers").create()?;
+    let mut assignment = TopicPartitionList::new();
+    assignment.add_partition_offset("headers", 0, Offset::Beginning)?;
+    consumer.assign(&assignment)?;
+    let first = consumer.poll(timeout).expect("missing first record")?;
+    assert!(first.try_headers()?.is_none());
+
+    // Rust header keys are &str, so use the native API to supply a bad
+    // second name after a valid one.
+    // SAFETY: first is unshared with no outstanding header borrows. The
+    // message takes ownership of the list and header_add copies each key.
+    unsafe {
+        let list = rdkafka_sys::rd_kafka_headers_new(2);
+        rdkafka_sys::rd_kafka_message_set_headers(first.ptr(), list);
+        for key in [b"h", b"\xff"] {
+            let status =
+                rdkafka_sys::rd_kafka_header_add(list, key.as_ptr().cast(), 1, std::ptr::null(), 0);
+            assert_eq!(
+                status,
+                rdkafka_sys::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_NO_ERROR
+            );
+        }
+    }
+    assert!(matches!(
+        first.try_headers(),
+        Err(KafkaError::MessageConsumption(RDKafkaErrorCode::BadMessage))
+    ));
+
+    let second = consumer.poll(timeout).expect("missing second record")?;
+    assert!(matches!(
+        second.try_headers(),
+        Err(KafkaError::MessageConsumption(RDKafkaErrorCode::BadMessage))
+    ));
+    assert!(second.headers().is_none());
+
+    // A large list widens the window for concurrent first reads. Both APIs
+    // must borrow the same key storage from a single native decode.
+    let third = consumer.poll(timeout).expect("missing third record")?;
+    let barrier = std::sync::Barrier::new(2);
+    thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            barrier.wait();
+            third.headers().unwrap().get(0).key
+        });
+        barrier.wait();
+        let headers = third.try_headers().unwrap().unwrap();
+        assert_eq!(headers.count(), 10_000);
+        let key = headers.get(0).key;
+        assert_eq!(key, "h");
+        assert!(std::ptr::eq(key, reader.join().unwrap()));
+    });
+    Ok(())
+}
