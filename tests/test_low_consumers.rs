@@ -584,8 +584,8 @@ fn committed_offsets_preserve_embedded_nul_metadata() -> Result<(), KafkaError> 
 }
 
 #[tokio::test]
-async fn try_headers_distinguishes_absent_and_undecodable_headers() -> Result<(), KafkaError> {
-    use rdkafka::message::{Header, OwnedHeaders};
+async fn try_headers_handles_absent_undecodable_and_shared_headers() -> Result<(), KafkaError> {
+    use rdkafka::message::{Header, Headers, OwnedHeaders};
     use rdkafka::producer::{FutureProducer, FutureRecord};
 
     let cluster = rdkafka::mocking::MockCluster::new(1)?;
@@ -594,15 +594,22 @@ async fn try_headers_distinguishes_absent_and_undecodable_headers() -> Result<()
     config.set("bootstrap.servers", cluster.bootstrap_servers());
     let producer: FutureProducer = config.create()?;
     // The bundled librdkafka decoder rejects counts above 100,000.
-    let mut oversized = OwnedHeaders::new_with_capacity(100_001);
-    for _ in 0..100_001 {
-        oversized = oversized.insert(Header {
-            key: "h",
-            value: Some(""),
-        });
-    }
+    let make_headers = |count| {
+        let mut headers = OwnedHeaders::new_with_capacity(count);
+        for _ in 0..count {
+            headers = headers.insert(Header {
+                key: "h",
+                value: Some(""),
+            });
+        }
+        headers
+    };
     let timeout = Duration::from_secs(10);
-    for headers in [None, Some(oversized)] {
+    for headers in [
+        None,
+        Some(make_headers(100_001)),
+        Some(make_headers(10_000)),
+    ] {
         let mut record = FutureRecord::<(), _>::to("headers")
             .partition(0)
             .payload("value");
@@ -624,5 +631,22 @@ async fn try_headers_distinguishes_absent_and_undecodable_headers() -> Result<()
         Err(KafkaError::MessageConsumption(RDKafkaErrorCode::BadMessage))
     ));
     assert!(second.headers().is_none());
+
+    // A large list widens the window for concurrent first reads. Both APIs
+    // must borrow the same key storage from a single native decode.
+    let third = consumer.poll(timeout).expect("missing third record")?;
+    let barrier = std::sync::Barrier::new(2);
+    thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            barrier.wait();
+            third.headers().unwrap().get(0).key
+        });
+        barrier.wait();
+        let headers = third.try_headers().unwrap().unwrap();
+        assert_eq!(headers.count(), 10_000);
+        let key = headers.get(0).key;
+        assert_eq!(key, "h");
+        assert!(std::ptr::eq(key, reader.join().unwrap()));
+    });
     Ok(())
 }

@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::os::raw::{c_char, c_void};
 use std::ptr;
 use std::str;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use rdkafka_sys as rdsys;
@@ -310,6 +310,7 @@ impl Headers for BorrowedHeaders {
 pub struct BorrowedMessage<'a> {
     ptr: NativePtr<RDKafkaMessage>,
     _event: Arc<NativeEvent>,
+    header_lock: Mutex<()>,
     _owner: PhantomData<&'a u8>,
 }
 
@@ -356,6 +357,7 @@ impl<'a> BorrowedMessage<'a> {
             Ok(BorrowedMessage {
                 ptr,
                 _event: event,
+                header_lock: Mutex::new(()),
                 _owner: PhantomData,
             })
         }
@@ -373,6 +375,7 @@ impl<'a> BorrowedMessage<'a> {
         let borrowed_message = BorrowedMessage {
             ptr: NativePtr::from_ptr(ptr).unwrap(),
             _event: event,
+            header_lock: Mutex::new(()),
             _owner: PhantomData,
         };
         if (*ptr).err.is_error() {
@@ -420,6 +423,9 @@ impl<'a> BorrowedMessage<'a> {
     }
 
     fn native_headers(&self) -> KafkaResult<Option<&BorrowedHeaders>> {
+        // librdkafka lazily installs the decoded list without synchronization.
+        // Serialize the getter across both APIs, then allow concurrent reads.
+        let _guard = self.header_lock.lock().unwrap();
         let mut native_headers_ptr = ptr::null_mut();
         // SAFETY: self owns a live message and the output slot is writable.
         // On success the message owns the returned list for the borrow of self.
