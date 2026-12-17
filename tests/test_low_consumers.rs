@@ -555,3 +555,30 @@ async fn test_invalid_consumer_position() {
         Err(KafkaError::MetadataFetch(RDKafkaErrorCode::UnknownGroup))
     );
 }
+
+#[test]
+fn committed_offsets_preserve_embedded_nul_metadata() -> Result<(), KafkaError> {
+    let cluster = rdkafka::mocking::MockCluster::new(1)?;
+    cluster.create_topic("events", 1, 1)?;
+    let consumer: BaseConsumer = ClientConfig::new()
+        .set("bootstrap.servers", cluster.bootstrap_servers())
+        .set("group.id", "orders")
+        .set("enable.auto.commit", "false")
+        .create()?;
+
+    for metadata in ["", "abc", "abc\0checkpoint"] {
+        let mut offsets = TopicPartitionList::new();
+        let mut entry = offsets.add_partition("events", 0);
+        entry.set_offset(Offset::Offset(42))?;
+        entry.set_metadata(metadata);
+        consumer.commit(&offsets, rdkafka::consumer::CommitMode::Sync)?;
+
+        let mut requested = TopicPartitionList::new();
+        requested.add_partition("events", 0);
+        let committed = consumer.committed_offsets(requested, Duration::from_secs(5))?;
+        let entry = committed.find_partition("events", 0).unwrap();
+        assert_eq!(entry.offset(), Offset::Offset(42));
+        assert!(entry.metadata_bytes() == metadata.as_bytes());
+    }
+    Ok(())
+}
