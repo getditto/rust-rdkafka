@@ -438,11 +438,18 @@ impl<C: ClientContext> AdminClient<C> {
         Ok(rx)
     }
 
-    /// Lists consumer group IDs visible to this client.
+    /// Lists consumer group IDs visible to this client across all brokers.
     ///
     /// Returns the first broker error even if other brokers returned groups.
+    /// Rejects [`AdminOptions::broker_id`] because targeting a single broker
+    /// would return partial cluster results.
     /// Kafka may silently omit groups the client is not authorized to see.
     pub async fn list_consumer_groups(&self, opts: &AdminOptions) -> KafkaResult<Vec<String>> {
+        if opts.broker_id.is_some() {
+            return Err(KafkaError::AdminOpCreation(
+                "broker_id is not supported for list_consumer_groups".into(),
+            ));
+        }
         let rx = {
             let (options, rx) = opts.to_native(self.client.native_ptr(), &mut ErrBuf::new())?;
             // SAFETY: the client and queue are live and librdkafka copies the options.

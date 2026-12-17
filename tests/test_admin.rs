@@ -842,6 +842,14 @@ async fn test_event_errors() {
 }
 
 #[tokio::test]
+async fn list_consumer_groups_rejects_broker_id() {
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new().create().unwrap();
+    let opts = AdminOptions::new().broker_id(2);
+    let error = admin.list_consumer_groups(&opts).await.unwrap_err();
+    assert!(matches!(error, KafkaError::AdminOpCreation(_)), "{error:?}");
+}
+
+#[tokio::test]
 async fn list_consumer_groups_reports_broker_errors() {
     // The mock brokers support metadata but do not implement ListGroups.
     let cluster = rdkafka::mocking::MockCluster::new(2).unwrap();
