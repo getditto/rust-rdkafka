@@ -625,6 +625,28 @@ async fn try_headers_handles_absent_undecodable_and_shared_headers() -> Result<(
     consumer.assign(&assignment)?;
     let first = consumer.poll(timeout).expect("missing first record")?;
     assert!(first.try_headers()?.is_none());
+
+    // Rust header keys are &str, so use the native API to supply a bad
+    // second name after a valid one.
+    // SAFETY: first is unshared with no outstanding header borrows. The
+    // message takes ownership of the list and header_add copies each key.
+    unsafe {
+        let list = rdkafka_sys::rd_kafka_headers_new(2);
+        rdkafka_sys::rd_kafka_message_set_headers(first.ptr(), list);
+        for key in [b"h", b"\xff"] {
+            let status =
+                rdkafka_sys::rd_kafka_header_add(list, key.as_ptr().cast(), 1, std::ptr::null(), 0);
+            assert_eq!(
+                status,
+                rdkafka_sys::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_NO_ERROR
+            );
+        }
+    }
+    assert!(matches!(
+        first.try_headers(),
+        Err(KafkaError::MessageConsumption(RDKafkaErrorCode::BadMessage))
+    ));
+
     let second = consumer.poll(timeout).expect("missing second record")?;
     assert!(matches!(
         second.try_headers(),
