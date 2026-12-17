@@ -582,3 +582,47 @@ fn committed_offsets_preserve_embedded_nul_metadata() -> Result<(), KafkaError> 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn try_headers_distinguishes_absent_and_undecodable_headers() -> Result<(), KafkaError> {
+    use rdkafka::message::{Header, OwnedHeaders};
+    use rdkafka::producer::{FutureProducer, FutureRecord};
+
+    let cluster = rdkafka::mocking::MockCluster::new(1)?;
+    cluster.create_topic("headers", 1, 1)?;
+    let mut config = ClientConfig::new();
+    config.set("bootstrap.servers", cluster.bootstrap_servers());
+    let producer: FutureProducer = config.create()?;
+    // The bundled librdkafka decoder rejects counts above 100,000.
+    let mut oversized = OwnedHeaders::new_with_capacity(100_001);
+    for _ in 0..100_001 {
+        oversized = oversized.insert(Header {
+            key: "h",
+            value: Some(""),
+        });
+    }
+    let timeout = Duration::from_secs(10);
+    for headers in [None, Some(oversized)] {
+        let mut record = FutureRecord::<(), _>::to("headers")
+            .partition(0)
+            .payload("value");
+        record.headers = headers;
+        producer
+            .send(record, timeout)
+            .await
+            .map_err(|(err, _)| err)?;
+    }
+    let consumer: BaseConsumer = config.set("group.id", "headers").create()?;
+    let mut assignment = TopicPartitionList::new();
+    assignment.add_partition_offset("headers", 0, Offset::Beginning)?;
+    consumer.assign(&assignment)?;
+    let first = consumer.poll(timeout).expect("missing first record")?;
+    assert!(first.try_headers()?.is_none());
+    let second = consumer.poll(timeout).expect("missing second record")?;
+    assert!(matches!(
+        second.try_headers(),
+        Err(KafkaError::MessageConsumption(RDKafkaErrorCode::BadMessage))
+    ));
+    assert!(second.headers().is_none());
+    Ok(())
+}

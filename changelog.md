@@ -4,6 +4,9 @@ See also the [rdkafka-sys changelog](rdkafka-sys/changelog.md).
 
 ## Unreleased
 
+* Add `BorrowedMessage::try_headers` to distinguish missing headers from decoding
+  errors.
+
 * Add `AdminClient::describe_acls`, `describe_cluster` and `describe_topics` for
   matching ACL counts and cluster and topic permissions.
 

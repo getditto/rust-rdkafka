@@ -279,9 +279,10 @@ impl Headers for BorrowedHeaders {
         if err.is_error() {
             None
         } else {
+            // SAFETY: the header list owns the NUL-terminated name and value.
             unsafe {
                 Some(Header {
-                    key: CStr::from_ptr(name_ptr).to_str().unwrap(),
+                    key: CStr::from_ptr(name_ptr).to_str().ok()?,
                     value: (!value_ptr.is_null())
                         .then(|| util::ptr_to_slice(value_ptr, value_size)),
                 })
@@ -404,6 +405,37 @@ impl<'a> BorrowedMessage<'a> {
         self.ptr.len
     }
 
+    /// Returns the message headers, distinguishing an absent header list
+    /// from a decoding error. Returns an error if a header name exposed by
+    /// librdkafka is invalid UTF-8. Like [`Message::headers`], this reads names
+    /// as C strings, so bytes after an embedded NUL are invisible.
+    pub fn try_headers(&self) -> KafkaResult<Option<&BorrowedHeaders>> {
+        let headers = self.native_headers()?;
+        if let Some(list) = headers {
+            if (0..list.count()).any(|i| list.try_get(i).is_none()) {
+                return Err(KafkaError::MessageConsumption(RDKafkaErrorCode::BadMessage));
+            }
+        }
+        Ok(headers)
+    }
+
+    fn native_headers(&self) -> KafkaResult<Option<&BorrowedHeaders>> {
+        let mut native_headers_ptr = ptr::null_mut();
+        // SAFETY: self owns a live message and the output slot is writable.
+        // On success the message owns the returned list for the borrow of self.
+        unsafe {
+            let err = rdsys::rd_kafka_message_headers(self.ptr.ptr(), &mut native_headers_ptr);
+            match err.into() {
+                RDKafkaErrorCode::NoError => Ok(Some(BorrowedHeaders::from_native_ptr(
+                    self,
+                    native_headers_ptr,
+                ))),
+                RDKafkaErrorCode::NoEnt => Ok(None),
+                code => Err(KafkaError::MessageConsumption(code)),
+            }
+        }
+    }
+
     /// Clones the content of the `BorrowedMessage` and returns an
     /// [`OwnedMessage`] that can outlive the consumer.
     ///
@@ -474,17 +506,7 @@ impl Message for BorrowedMessage<'_> {
     }
 
     fn headers(&self) -> Option<&BorrowedHeaders> {
-        let mut native_headers_ptr = ptr::null_mut();
-        unsafe {
-            let err = rdsys::rd_kafka_message_headers(self.ptr.ptr(), &mut native_headers_ptr);
-            match err.into() {
-                RDKafkaErrorCode::NoError => {
-                    Some(BorrowedHeaders::from_native_ptr(self, native_headers_ptr))
-                }
-                RDKafkaErrorCode::NoEnt => None,
-                _ => None,
-            }
-        }
+        self.native_headers().ok().flatten()
     }
 }
 
@@ -852,6 +874,19 @@ mod test {
         assert_eq!(Timestamp::NotAvailable.to_millis(), None);
         let t: Timestamp = 100.into();
         assert_eq!(t, Timestamp::CreateTime(100));
+    }
+
+    #[test]
+    fn invalid_header_name_is_not_a_rust_string() {
+        let headers = OwnedHeaders::new();
+        // SAFETY: the native list copies this single byte during insertion.
+        // A null value pointer and zero length encode a null header value.
+        let status = unsafe {
+            rdsys::rd_kafka_header_add(headers.ptr(), b"\xff".as_ptr().cast(), 1, ptr::null(), 0)
+        };
+        assert!(!status.is_error());
+        assert_eq!(headers.count(), 1);
+        assert!(headers.try_get(0).is_none());
     }
 
     #[test]
