@@ -63,6 +63,14 @@ impl From<SystemTime> for Timestamp {
 //    }
 //}
 
+#[cold]
+fn header_access_error(idx: usize, count: usize) -> ! {
+    if idx < count {
+        panic!("failed to decode header at index {idx}");
+    }
+    panic!("headers index out of bounds: the count is {count} but the index is {idx}");
+}
+
 /// A generic representation of Kafka message headers.
 ///
 /// This trait represents readable message headers. Headers are key-value pairs
@@ -76,40 +84,30 @@ pub trait Headers {
     /// Gets the specified header, where the first header corresponds to
     /// index 0.
     ///
-    /// Panics if the index is out of bounds.
+    /// Panics if the index is out of bounds or the header name is invalid UTF-8.
     fn get(&self, idx: usize) -> Header<'_, &[u8]> {
-        self.try_get(idx).unwrap_or_else(|| {
-            panic!(
-                "headers index out of bounds: the count is {} but the index is {}",
-                self.count(),
-                idx,
-            )
-        })
+        self.try_get(idx)
+            .unwrap_or_else(|| header_access_error(idx, self.count()))
     }
 
     /// Like [`Headers::get`], but the value of the header will be converted
     /// to the specified type.
     ///
-    /// Panics if the index is out of bounds.
+    /// Panics if the index is out of bounds or the header name is invalid UTF-8.
     fn get_as<V>(&self, idx: usize) -> Result<Header<'_, &V>, V::Error>
     where
         V: FromBytes + ?Sized,
     {
-        self.try_get_as(idx).unwrap_or_else(|| {
-            panic!(
-                "headers index out of bounds: the count is {} but the index is {}",
-                self.count(),
-                idx,
-            )
-        })
+        self.try_get_as(idx)
+            .unwrap_or_else(|| header_access_error(idx, self.count()))
     }
 
-    /// Like [`Headers::get`], but returns an option if the header is out of
-    /// bounds rather than panicking.
+    /// Returns `None` if the index is out of bounds or the header name is
+    /// invalid UTF-8.
     fn try_get(&self, idx: usize) -> Option<Header<'_, &[u8]>>;
 
-    /// Like [`Headers::get`], but returns an option if the header is out of
-    /// bounds rather than panicking.
+    /// Returns `None` if the index is out of bounds or the header name is
+    /// invalid UTF-8.
     fn try_get_as<V>(&self, idx: usize) -> Option<Result<Header<'_, &V>, V::Error>>
     where
         V: FromBytes + ?Sized,
@@ -117,7 +115,7 @@ pub trait Headers {
         self.try_get(idx).map(|header| header.parse())
     }
 
-    /// Iterates over all headers in order.
+    /// Iterates over all headers in order. Panics on an invalid UTF-8 name.
     fn iter(&self) -> HeadersIter<'_, Self>
     where
         Self: Sized,
@@ -882,8 +880,7 @@ mod test {
         assert_eq!(t, Timestamp::CreateTime(100));
     }
 
-    #[test]
-    fn invalid_header_name_is_not_a_rust_string() {
+    fn headers_with_invalid_name() -> OwnedHeaders {
         let headers = OwnedHeaders::new();
         // SAFETY: the native list copies this single byte during insertion.
         // A null value pointer and zero length encode a null header value.
@@ -891,8 +888,26 @@ mod test {
             rdsys::rd_kafka_header_add(headers.ptr(), b"\xff".as_ptr().cast(), 1, ptr::null(), 0)
         };
         assert!(!status.is_error());
+        headers
+    }
+
+    #[test]
+    fn invalid_header_name_is_not_a_rust_string() {
+        let headers = headers_with_invalid_name();
         assert_eq!(headers.count(), 1);
         assert!(headers.try_get(0).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "failed to decode header at index 0")]
+    fn invalid_header_name_is_not_an_index_error() {
+        headers_with_invalid_name().get(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "headers index out of bounds: the count is 0 but the index is 0")]
+    fn missing_header_is_an_index_error() {
+        let _ = OwnedHeaders::new().get_as::<str>(0);
     }
 
     #[test]
