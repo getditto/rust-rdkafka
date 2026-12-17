@@ -474,16 +474,17 @@ impl<C: ClientContext> AdminClient<C> {
                     "missing ListConsumerGroups result".into(),
                 ));
             }
-            let mut count = 0;
-            let errors = rdsys::rd_kafka_ListConsumerGroups_result_errors(result, &mut count);
-            if count > 0 {
+            let mut error_count = 0;
+            let errors = rdsys::rd_kafka_ListConsumerGroups_result_errors(result, &mut error_count);
+            if error_count > 0 {
                 return Err(KafkaError::GroupListFetch(
                     rdsys::rd_kafka_error_code(*errors).into(),
                 ));
             }
-            let groups = rdsys::rd_kafka_ListConsumerGroups_result_valid(result, &mut count);
-            let mut ids = Vec::with_capacity(count);
-            for i in 0..count {
+            let mut group_count = 0;
+            let groups = rdsys::rd_kafka_ListConsumerGroups_result_valid(result, &mut group_count);
+            let mut ids = Vec::with_capacity(group_count);
+            for i in 0..group_count {
                 let id = rdsys::rd_kafka_ConsumerGroupListing_group_id(*groups.add(i));
                 ids.push(
                     CStr::from_ptr(id)
