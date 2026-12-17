@@ -138,8 +138,12 @@ impl<'a> TopicPartitionListElem<'a> {
 
     /// Returns the optional metadata associated with the entry.
     pub fn metadata(&self) -> &str {
-        let bytes = unsafe { util::ptr_to_slice(self.ptr.metadata, self.ptr.metadata_size) };
-        str::from_utf8(bytes).expect("Metadata is not UTF-8")
+        str::from_utf8(self.metadata_bytes()).expect("Metadata is not UTF-8")
+    }
+
+    /// Returns the original offset metadata without requiring UTF-8.
+    pub fn metadata_bytes(&self) -> &[u8] {
+        unsafe { util::ptr_to_slice(self.ptr.metadata, self.ptr.metadata_size) }
     }
 
     /// Sets the optional metadata associated with the entry.
@@ -412,6 +416,18 @@ mod tests {
     use super::*;
 
     use std::collections::HashMap;
+
+    #[test]
+    fn reads_binary_metadata() {
+        let mut list = TopicPartitionList::new();
+        let mut entry = list.add_partition("topic", 0);
+        assert!(entry.metadata_bytes().is_empty());
+        entry.set_metadata("ab");
+        assert_eq!(entry.metadata(), "ab");
+        // SAFETY: set_metadata allocated two writable bytes owned by this entry.
+        unsafe { *entry.ptr.metadata.cast::<u8>() = 0xff };
+        assert_eq!(entry.metadata_bytes(), &[0xff, b'b']);
+    }
 
     #[test]
     fn offset_conversion() {
